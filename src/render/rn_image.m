@@ -195,13 +195,24 @@ static bool block_alias_ok(id<MTLDevice> dev) {
 static id<MTLTexture> block_texture(RnImage *im, MTLPixelFormat fmt, id<MTLTexture> t) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
-    if (!im->blocks && t.mipmapLevelCount == 1 && t.arrayLength == 1 && t.textureType == MTLTextureType2D && im->mem && im->mem->heap &&
+    if (!im->blocks && t.heap && (!im->mem || (__bridge void *)t.heap != im->mem->heap || t.heapOffset != im->offset)) {
+        static _Atomic int said; if (said++ < 12) RN_LOG("views: a %ux%u block-compressed image is on heap %p at %lu, its memory record says %p at %llu\n",
+            (unsigned)t.width, (unsigned)t.height, (__bridge void *)t.heap, (unsigned long)t.heapOffset, im->mem ? im->mem->heap : NULL, (unsigned long long)im->offset);
+    }
+    if (!im->blocks && t.mipmapLevelCount == 1 && t.arrayLength == 1 && t.textureType == MTLTextureType2D && t.heap &&
         block_alias_ok(RN_OBJ(id<MTLDevice>, rn_gpu.mtl))) {   // the same memory, nothing to copy
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:MAX(1u, ((uint32_t)t.width + 3) / 4)
                                                                                    height:MAX(1u, ((uint32_t)t.height + 3) / 4) mipmapped:NO];
         d.storageMode = MTLStorageModePrivate;
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
-        id<MTLTexture> b = [RN_OBJ(id<MTLHeap>, im->mem->heap) newTextureWithDescriptor:d offset:im->offset];
+        // only inside the image's own memory: a texture of blocks that needs more (a writable texture can be laid out
+        // larger) would write over whatever the engine placed after the image (its draw records, among others)
+        MTLSizeAndAlign need = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) heapTextureSizeAndAlignWithDescriptor:d];
+        bool fits = need.size <= im->size && need.align && t.heapOffset % need.align == 0;
+        { static _Atomic int said; if (said++ < 12) RN_LOG("views: %ux%u block-compressed image (format %d): its memory %llu bytes at %llu of a %lu-byte heap, a texture of blocks needs %lu (alignment %lu): %s\n",
+              (unsigned)t.width, (unsigned)t.height, im->ci.format, (unsigned long long)im->size, (unsigned long long)t.heapOffset, (unsigned long)t.heap.size,
+              (unsigned long)need.size, (unsigned long)need.align, fits ? "shared" : "too big, copied instead"); }
+        id<MTLTexture> b = fits ? [t.heap newTextureWithDescriptor:d offset:t.heapOffset] : nil;   // the image's own heap and place
         if (b && b.compressionType == 0) {
             rn_resident((__bridge void *)b, true); rn_resident_commit();
             im->block_bytes = fmt == MTLPixelFormatRGBA32Uint || fmt == MTLPixelFormatRGBA32Sint || fmt == MTLPixelFormatRGBA32Float ? 16 : 8;
