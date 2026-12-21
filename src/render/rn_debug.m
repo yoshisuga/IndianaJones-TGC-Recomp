@@ -167,7 +167,7 @@ void *rn_dbg_snap_target(void *texp) {
     if (!trig[0]) snprintf(trig, sizeof trig, "%s/Library/Caches/IndianaJonesTGC-recomp/snap-now", getenv("HOME") ? getenv("HOME") : "/tmp");
     NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/IndianaJonesTGC-recomp/snap"];
     if (!snap_left && frames_presented % 15 == 0 && access(trig, F_OK) == 0) {
-        unlink(trig); snap_left = 8;
+        unlink(trig); snap_left = getenv("RT_RN_SNAP_FRAMES") ? atoi(getenv("RT_RN_SNAP_FRAMES")) : 8;   // RT_RN_SNAP_FRAMES: a longer burst
         [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     }
