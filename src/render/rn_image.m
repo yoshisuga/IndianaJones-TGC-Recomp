@@ -100,6 +100,7 @@ void I_vulkan_1_dll_vkCreateImage(CPU *c) {
 void I_vulkan_1_dll_vkDestroyImage(CPU *c) {
     RnImage *im = PTR(A1);
     if (!im) return;
+    { extern void rn_bind_log(const char *, void *, void *, uint64_t, uint64_t); if (im->mem) rn_bind_log("-img", im, im->mem, im->offset, im->size); }
     extern _Atomic int64_t rn_mem_placed_img, rn_mem_own_tex;
     if (im->tex) { if (im->mem) rn_mem_placed_img -= im->size; else if (!im->uncounted) rn_mem_own_tex -= im->size; }
     rn_defer_retire(im->tex); im->tex = NULL;   // command buffers don't keep it alive
@@ -124,6 +125,7 @@ void I_vulkan_1_dll_vkBindImageMemory(CPU *c) {
     { extern _Atomic int64_t rn_mem_placed_img, rn_mem_own_tex; if (!im->tex || !im->mem) rn_mem_placed_img += im->size;
       if (im->tex && !im->mem && !im->uncounted) rn_mem_own_tex -= im->size; im->uncounted = false; }
     im->tex = RN_RETAIN(t); im->mem = m; im->offset = off;
+    { extern void rn_bind_log(const char *, void *, void *, uint64_t, uint64_t); rn_bind_log("img", im, m, off, im->size); }
     rn_zero_texture(im->tex);
     RET(VK_SUCCESS);
 }

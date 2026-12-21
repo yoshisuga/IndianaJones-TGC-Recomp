@@ -1,9 +1,13 @@
+#include <string.h>
 // Image copies the engine records into a context's command buffer (RE1 style: at the engine's call sites, from the
 // region description the engine built). A blit encoder on the context's Metal command buffer; the next pass ends it.
 #import <Metal/Metal.h>
 #include "rn.h"
 #include "rn_objects.h"
 #include "rn_mtl.h"
+#include <stdatomic.h>
+void rn_stage_note(RnCmd *cmd, void *buf, uint64_t off, uint64_t size, uint64_t dst);
+void *rn_stage_snap(RnCmd *cmd, void *buf, uint64_t off, uint64_t size, uint64_t *snap_off);
 
 static id<MTLBlitCommandEncoder> blit_on(RnCmd *cmd) {
     if (cmd->enc && cmd->enc_kind == RN_ENC_BLIT) return RN_OBJ(id<MTLBlitCommandEncoder>, cmd->enc);
@@ -19,13 +23,15 @@ static id<MTLBlitCommandEncoder> blit_on(RnCmd *cmd) {
 // that joins an open encoder waits for the ones before it when it reads what they wrote, or writes what they read
 // or wrote; copies between unrelated resources need no barrier. RT_RN_ALL_BARRIERS=1: a barrier before every copy
 // that joins an encoder, and at every barrier the engine asks for.
-bool rn_all_barriers(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_ALL_BARRIERS") != NULL; return v; }
+// RT_RN_ALL_BARRIERS=1: a barrier between every two copies, and at every engine barrier; =copy / =engine: only one
+static int all_barriers(void) { static int v = -1; if (v < 0) { const char *e = getenv("RT_RN_ALL_BARRIERS"); v = !e ? 0 : !strcmp(e, "copy") ? 1 : !strcmp(e, "engine") ? 2 : 3; } return v; }
+bool rn_all_barriers(void) { return all_barriers() & 2; }
 static id<MTLBlitCommandEncoder> blit_for(RnCmd *cmd, void *src, void *dst) {
     bool joined = cmd->enc && cmd->enc_kind == RN_ENC_BLIT;
     id<MTLBlitCommandEncoder> b = blit_on(cmd);
     if (!joined) cmd->nblit_read = cmd->nblit_wrote = 0;
     else {
-        bool after = rn_all_barriers() || cmd->nblit_read == 16 || cmd->nblit_wrote == 16;
+        bool after = (all_barriers() & 1) || cmd->nblit_read == 16 || cmd->nblit_wrote == 16;
         for (uint32_t k = 0; k < cmd->nblit_wrote && !after; k++) after = cmd->blit_wrote[k] == dst || (src && cmd->blit_wrote[k] == src);
         for (uint32_t k = 0; k < cmd->nblit_read && !after; k++) after = cmd->blit_read[k] == dst;
         if (after) { rn_count_site(0); rn_enc_barrier(cmd->enc, RN_ENC_BLIT); cmd->nblit_read = cmd->nblit_wrote = 0; }
@@ -87,10 +93,84 @@ void rn_copy_buffer(uint64_t cmdh, uint64_t src, uint64_t dst, uint32_t count, u
                 continue;
             }
             if (!b) b = blit_for(cmd, sb->mtl, db->mtl);
-            rn_sparse_check(sb->mtl, so, r->size, "a copy (source)"); rn_sparse_check(db->mtl, dof, r->size, "a copy (destination)");
-            [b copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:dof size:r->size];
+            rn_sparse_cmd = cmd; rn_sparse_check(sb->mtl, so, r->size, "a copy (source)"); rn_sparse_check(db->mtl, dof, r->size, "a copy (destination)"); rn_sparse_cmd = NULL;
+            { uint64_t snap_off; void *snap_buf = rn_stage_snap(cmd, (__bridge void *)s, so, r->size, &snap_off);
+              if (snap_buf) [b copyFromBuffer:(__bridge id<MTLBuffer>)snap_buf sourceOffset:snap_off toBuffer:d destinationOffset:dof size:r->size];
+              else [b copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:dof size:r->size]; }
+            rn_stage_note(cmd, (__bridge void *)s, so, r->size, d.gpuAddress + dof);
         }
     }
+}
+
+// (debugging, RT_RN_STAGE_CHECK=1) copies from CPU-visible buffers: their source bytes hashed when the command buffer is
+// submitted and again once the GPU has run it. A difference: the engine wrote them again before the copy ran (a fence
+// that said done too early, or one it didn't wait for), and the copy took whatever was there by then.
+typedef struct { const uint8_t *p; uint64_t size, dst; } StageRec;
+// RT_RN_STAGE_SNAP=1: a small copy from a CPU-visible buffer reads a copy of its bytes taken at the submit instead,
+// in memory of ours: what the engine writes there after the submit can't reach the GPU's copy any more
+typedef struct { const uint8_t *from; uint8_t *to; uint64_t size; } SnapRec;
+#define SNAP_SIZE (128u << 20)
+#define SNAP_BLOCK (1u << 20)
+static bool snap_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_STAGE_SNAP") != NULL; return v; }
+void *rn_stage_snap(RnCmd *cmd, void *buf, uint64_t off, uint64_t size, uint64_t *snap_off) {
+    static id<MTLBuffer> snap; static uint64_t head, block_t[SNAP_SIZE / SNAP_BLOCK]; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static _Atomic uint64_t n_snap, n_direct, n_busy; static _Atomic int said;
+    if (!snap_on()) return NULL;
+    id<MTLBuffer> s = (__bridge id<MTLBuffer>)buf;
+    if (s.storageMode != MTLStorageModeShared || size > (256u << 10)) { n_direct++; return NULL; }
+    pthread_mutex_lock(&mu);
+    if (!snap) {
+        snap = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:SNAP_SIZE options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined | MTLResourceHazardTrackingModeUntracked];
+        snap.label = @"upload snapshots"; rn_resident((__bridge void *)snap, true); rn_resident_commit();
+        RN_LOG("upload snapshots: on\n");
+    }
+    uint64_t sz = (size + 255) & ~255ull, at = head, now = rn_now();   // head: an offset in the pool
+    if (at / SNAP_BLOCK != (at + sz - 1) / SNAP_BLOCK) at = (at / SNAP_BLOCK + 1) * SNAP_BLOCK;   // (within one block)
+    if (at + sz > SNAP_SIZE) at = 0;
+    uint64_t blk = at / SNAP_BLOCK;
+    bool fresh_block = at % SNAP_BLOCK == 0 || head / SNAP_BLOCK != blk;
+    if (fresh_block && block_t[blk] && now - block_t[blk] < 300000000ull) { pthread_mutex_unlock(&mu); n_busy++; return NULL; }
+    block_t[blk] = now;
+    head = at + sz;
+    pthread_mutex_unlock(&mu);
+    if (cmd->nsnap == cmd->csnap) { cmd->csnap = cmd->csnap ? cmd->csnap * 2 : 64; cmd->snap = realloc(cmd->snap, cmd->csnap * sizeof(SnapRec)); }
+    ((SnapRec *)cmd->snap)[cmd->nsnap++] = (SnapRec){(const uint8_t *)s.contents + off, (uint8_t *)snap.contents + at, size};
+    if (++n_snap % 200000 == 0 && said++ < 20) RN_LOG("upload snapshots: %llu copies read snapshots, %llu direct (large or not CPU-visible), %llu direct with the pool busy\n",
+                                                     (unsigned long long)n_snap, (unsigned long long)n_direct, (unsigned long long)n_busy);
+    *snap_off = at;
+    return (__bridge void *)snap;
+}
+void rn_stage_submit(RnCmd *cmd) {   // (at the submit, before its command buffers are committed)
+    for (uint32_t i = 0; i < cmd->nsnap; i++) { SnapRec *r = &((SnapRec *)cmd->snap)[i]; memcpy(r->to, r->from, r->size); }
+}
+static bool stage_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_STAGE_CHECK") != NULL; return v; }
+static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
+void rn_stage_note(RnCmd *cmd, void *buf, uint64_t off, uint64_t size, uint64_t dst) {
+    if (!stage_on()) return;
+    id<MTLBuffer> s = (__bridge id<MTLBuffer>)buf;
+    if (s.storageMode != MTLStorageModeShared || size > (4u << 20)) return;
+    if (cmd->nstage == cmd->cstage) { cmd->cstage = cmd->cstage ? cmd->cstage * 2 : 64; cmd->stage = realloc(cmd->stage, cmd->cstage * sizeof(StageRec)); }
+    ((StageRec *)cmd->stage)[cmd->nstage++] = (StageRec){(const uint8_t *)s.contents + off, size, dst};
+}
+void rn_stage_reset(RnCmd *cmd) { cmd->nstage = 0; cmd->nsnap = 0; }
+void rn_stage_watch(RnCmd *cmd, void *cb) {
+    if (!cmd->nstage || !cb) return;
+    uint32_t n = cmd->nstage; StageRec *list = malloc(n * sizeof *list); uint64_t *h = malloc(n * 8);
+    memcpy(list, cmd->stage, n * sizeof *list);
+    for (uint32_t i = 0; i < n; i++) h[i] = fnv(list[i].p, list[i].size);
+    double t0 = rn_now() / 1e9;
+    rn_cb_done(cb, ^(double start, double end, NSError *error) {
+        static _Atomic uint64_t checked, changed, bytes, last; static _Atomic int said;
+        uint32_t bad = 0, fi = 0;
+        for (uint32_t i = 0; i < n; i++) { bytes += list[i].size; if (fnv(list[i].p, list[i].size) != h[i] && !bad++) fi = i; }
+        checked += n; changed += bad;
+        if (bad && said++ < 40) RN_LOG("staging check: %u of %u copies' sources changed between submit and the GPU finishing (%.1f ms; first 0x%llx bytes to GPU 0x%llx); so far %llu of %llu\n",
+                                       bad, n, (rn_now() / 1e9 - t0) * 1e3, (unsigned long long)list[fi].size, (unsigned long long)list[fi].dst, (unsigned long long)changed, (unsigned long long)checked);
+        uint64_t c = checked, l = last;
+        if (c - l >= 50000 && atomic_compare_exchange_strong(&last, &l, c))
+            RN_LOG("staging check: %llu copies (%llu MB) checked, %llu changed\n", (unsigned long long)c, (unsigned long long)(bytes >> 20), (unsigned long long)changed);
+        free(list); free(h);
+    });
 }
 
 // buffer -> image copies (the image streamer's texture uploads): cmd, buffer, image, count VkBufferImageCopy regions
@@ -151,6 +231,7 @@ void rn_fill_buffer(uint64_t cmdh, uint64_t buffer, uint64_t off, uint64_t size,
         if (size == ~0ull) size = db->size > off ? db->size - off : 0;
         if (at + size > d.length) size = d.length > at ? d.length - at : 0;
         if ((v & 0xff) * 0x01010101u != v) { static int said; if (said++ < 20) RN_LOG("fill buffer dropped: value %08x is not one byte repeated\n", v); return; }
+        if (size && v) { static _Atomic int said; if (said++ < 40) RN_LOG("fill buffer: %p (%llu bytes) at 0x%llx + 0x%llx with %08x\n", (void *)db, (unsigned long long)db->size, (unsigned long long)off, (unsigned long long)size, v); }
         if (size) {
             id<MTLBlitCommandEncoder> b = blit_for(cmd, NULL, db->mtl);
             rn_sparse_check(db->mtl, at, size, "a fill");

@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <pthread.h>
 // id Tech 8's transfer queue on Metal (Engine -> Metal: the engine's own function, as in DOOM Eternal).
 //
@@ -148,6 +149,38 @@ static void wait_for_ranges(id<MTLBlitCommandEncoder> blit, RnRanges *ranges, Rn
     rn_count_site(5);
     rn_enc_barrier((__bridge void *)blit, RN_ENC_BLIT);
 }
+// (debugging, RT_RN_STAGE_CHECK=1) the staging bytes a batch copies from, hashed when the copy is recorded and again once
+// the GPU has run it: a difference is the engine writing the staging memory again before the copy ran
+typedef struct { const uint8_t *p; uint64_t size, hash, dst_gpu; } StageCk;
+static __thread StageCk *stage_ck; static __thread uint32_t nstage_ck, stage_ck_cap; static __thread uint64_t stage_ck_bytes;
+static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
+static bool stage_check_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_STAGE_CHECK") != NULL; return v; }
+static void stage_note(id<MTLBuffer> s, uint64_t off, uint64_t size, uint64_t dst_gpu) {
+    if (!stage_check_on()) return;
+    { static _Atomic uint64_t by_mode[4], skipped_big; static _Atomic int said; if (s.storageMode < 4) by_mode[s.storageMode]++; if (size > (1u << 20)) skipped_big++;
+      uint64_t t = by_mode[0] + by_mode[1] + by_mode[2] + by_mode[3]; if (t % 50000 == 0 && said++ < 10) RN_LOG("staging check: sources by storage mode shared %llu managed %llu private %llu memoryless %llu; over 1 MB %llu\n",
+          (unsigned long long)by_mode[0], (unsigned long long)by_mode[1], (unsigned long long)by_mode[2], (unsigned long long)by_mode[3], (unsigned long long)skipped_big); }
+    if (s.storageMode != MTLStorageModeShared || size > (1u << 20) || stage_ck_bytes > (16u << 20)) return;
+    if (nstage_ck == stage_ck_cap) { stage_ck_cap = stage_ck_cap ? stage_ck_cap * 2 : 256; stage_ck = realloc(stage_ck, stage_ck_cap * sizeof *stage_ck); }
+    const uint8_t *p = (const uint8_t *)s.contents + off;
+    stage_ck[nstage_ck++] = (StageCk){p, size, fnv(p, size), dst_gpu}; stage_ck_bytes += size;
+}
+static void stage_watch(void *cb) {
+    if (!nstage_ck) return;
+    StageCk *list = stage_ck; uint32_t n = nstage_ck; double t0 = rn_now() / 1e9;
+    stage_ck = NULL; nstage_ck = stage_ck_cap = 0; stage_ck_bytes = 0;
+    rn_cb_done(cb, ^(double start, double end, NSError *error) {
+        static _Atomic uint64_t checked, changed; static _Atomic int said;
+        uint32_t bad = 0; uint64_t first_dst = 0, first_size = 0;
+        for (uint32_t i = 0; i < n; i++) if (fnv(list[i].p, list[i].size) != list[i].hash) { if (!bad++) { first_dst = list[i].dst_gpu; first_size = list[i].size; } }
+        checked += n; changed += bad;
+        if (bad && said++ < 40) RN_LOG("staging check: %u of %u copies' sources changed before the GPU finished them (%.1f ms after recording; first: 0x%llx bytes to GPU 0x%llx); so far %llu of %llu\n",
+                                       bad, n, (rn_now() / 1e9 - t0) * 1e3, (unsigned long long)first_size, (unsigned long long)first_dst, (unsigned long long)changed, (unsigned long long)checked);
+        { static _Atomic uint64_t last; uint64_t c = checked, l = last; if (c - l >= 20000 && atomic_compare_exchange_strong(&last, &l, c))
+            RN_LOG("staging check: %llu copies checked, %llu changed\n", (unsigned long long)c, (unsigned long long)changed); }
+        free(list);
+    });
+}
 static void copy_buffer(id<MTLBlitCommandEncoder> blit, RnRanges *ranges, uint64_t src, uint64_t dst, uint64_t so, uint64_t dof, uint64_t size) {
     NSUInteger sb, db; id<MTLBuffer> s = buffer_of(src, &sb), d = buffer_of(dst, &db);
     if (!s || !d || !size) { static int said; if (size && said++ < 20) RN_LOG("transfer copy dropped: no buffer (src %p dst %p)\n", (__bridge void *)s, (__bridge void *)d); return; }
@@ -159,6 +192,7 @@ static void copy_buffer(id<MTLBlitCommandEncoder> blit, RnRanges *ranges, uint64
     uint64_t from = s.gpuAddress + sb + so, to = d.gpuAddress + db + dof;
     wait_for_ranges(blit, ranges, (RnRange){from, from + size}, (RnRange){to, to + size});
     [blit copyFromBuffer:s sourceOffset:sb + so toBuffer:d destinationOffset:db + dof size:size];
+    stage_note(s, sb + so, size, to);
     if (((RnBuffer *)PTR(dst))->sparse) sparse_write((__bridge void *)d, db + dof, size);
 }
 
@@ -261,8 +295,12 @@ void rn_transfer_run(CPU *c) {
             v = ++fence->next;
             fence->target = v;
         }
-        { extern __thread int rn_commit_tag; rn_commit_tag = 5; rn_cb_commit(cb); rn_commit_tag = 0; }
-        if (fence) rn_queue_signal(fence->event, v);
+        stage_watch(cb);
+        extern bool rn_transfer_hold(void *cb, void *event, uint64_t v);
+        if (!rn_transfer_hold(cb, fence ? fence->event : NULL, v)) {
+            { extern __thread int rn_commit_tag; rn_commit_tag = 5; rn_cb_commit(cb); rn_commit_tag = 0; }
+            if (fence) rn_queue_signal(fence->event, v);
+        }
     }
     (void)arg2;
     RET(done);

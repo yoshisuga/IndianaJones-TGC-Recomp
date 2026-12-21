@@ -703,6 +703,11 @@ void rn_compute_create(uint64_t info, uint64_t out) {
                 p->structures = rn_pipeline_structures(p);
                 if (s->name[0]) strlcpy(p->name, s->name, sizeof p->name);
                 else snprintf(p->name, sizeof p->name, "c%016llx", (unsigned long long)s->hash);
+                uint64_t want = (uint64_t)MAX(si->wg[0], 1u) * MAX(si->wg[1], 1u) * MAX(si->wg[2], 1u);
+                static _Atomic int said;
+                if (want > ps.maxTotalThreadsPerThreadgroup && said++ < 40)
+                    RN_LOG("compute %s: %llu threads a group (%ux%ux%u), the pipeline takes at most %lu (threadgroup memory %lu bytes)\n", p->name,
+                           (unsigned long long)want, si->wg[0], si->wg[1], si->wg[2], (unsigned long)ps.maxTotalThreadsPerThreadgroup, (unsigned long)ps.staticThreadgroupMemoryLength);
             }
         }
     }

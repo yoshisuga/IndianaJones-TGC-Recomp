@@ -27,7 +27,9 @@ typedef struct RnBuffer {
 extern int rn_nsparse;
 void rn_buffer_back(RnBuffer *b);   // rn_resource.m
 uint64_t rn_addr_real(uint64_t a);   // rn_resource.m: a device address the engine holds -> the Metal address (0: nothing there yet)
-void rn_sparse_bind(const void *binds, uint32_t n);   // VkSparseBufferMemoryBindInfo[n], made now; the engine's own call for them does nothing
+void rn_sparse_bind(const void *binds, uint32_t n);
+extern __thread struct RnCmd *rn_sparse_cmd;   // (debugging) the command buffer a checked copy is recorded into
+void rn_bind_log(const char *kind, void *obj, void *mem, uint64_t off, uint64_t size);   // (debugging: RT_RN_BIND_LOG, rn_resource.m)   // VkSparseBufferMemoryBindInfo[n], made now; the engine's own call for them does nothing
 void rn_sparse_zero_check(void);
 void rn_sparse_check_(void *mtl, uint64_t off, uint64_t size, const char *what);
 #define rn_sparse_check(mtl, off, size, what) do { if (rn_nsparse) rn_sparse_check_((mtl), (off), (size), (what)); } while (0)
@@ -109,6 +111,12 @@ typedef struct RnCmd {
     // before it for the command buffer whose kernels turn the pass's draw records into indirect command buffers
     // (rn_cmd_pre_enc): those are only known while the pass is recorded, and have to run before it.
     void **segs; uint32_t nsegs, csegs, pre_slot;
+    // closed and not yet submitted (rn_frame.m): its Metal command buffers in order, committed when vkQueueSubmit
+    // names it; close_seq / close_thread: when and where it was closed (debugging)
+    void **closed; uint32_t nclosed, cclosed; uint64_t close_seq; void *close_thread;
+    uint64_t submits;   // (debugging) times its Metal command buffers were committed by a submit
+    void *stage; uint32_t nstage, cstage;
+    void *snap; uint32_t nsnap, csnap;   // (RT_RN_STAGE_SNAP) its copies that read a snapshot taken at the submit (rn_copy.m)   // (debugging, RT_RN_STAGE_CHECK) its copies from CPU-visible buffers (rn_copy.m)
     bool pre_ok;        // the open render pass has such a place
     // what the open encoder has done since its last barrier (rn_copy.m, rn_cmd_barrier): the resources its copies
     // read and wrote, and whether a compute encoder has dispatched. A barrier with nothing before it is not encoded.

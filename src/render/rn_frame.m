@@ -1,3 +1,4 @@
+#include <pthread.h>
 // id Tech 7's frame on Metal (RE1 style: the engine's own functions and call sites):
 //
 //   swap chain   idSwapChain::Recreate 141d098b0, AcquireBackbuffer 141d09280, Present 141d09670 (natives): the
@@ -101,9 +102,14 @@ void rn_cmd_open(uint64_t token) {
         rn_cb_drop(cmd->mtl); cmd->mtl = NULL;
         free(cmd->span); cmd->span = NULL;   // never committed: no handler will touch it
     }
+    if (cmd->nclosed) {   // closed and never submitted: committed now, as before (they may hold the engine's writes)
+        static _Atomic int said; if (said++ < 8) RN_LOG("submit: a command buffer reopened without being submitted (%u Metal command buffers committed now)\n", cmd->nclosed);
+        for (uint32_t i = 0; i < cmd->nclosed; i++) rn_cb_commit(cmd->closed[i]);
+        cmd->nclosed = 0;
+    }
     rn_resident_commit();
     cmd->built = cmd->beside = false;
-    cmd->nbuild_reads = 0;
+    cmd->nbuild_reads = 0; cmd->nstage = 0; cmd->nsnap = 0;
     cmd->nicb_jobs = 0;   // (a pass left open when the command buffer was dropped: its kernels went with it)
     cmd->span = calloc(1, sizeof *cmd->span);
     cmd->key = cmd->mtl = cmd_cb_new(cmd);
@@ -160,6 +166,12 @@ void rn_cmd_barrier(uint64_t token) {
         // flushes its barriers in runs, one call a resource)
         extern bool rn_all_barriers(void);
         bool dirty = cmd->enc_kind == RN_ENC_COMPUTE ? cmd->comp_dirty : cmd->nblit_read || cmd->nblit_wrote;
+        if (!dirty) {   // (debugging: how often)
+            static _Atomic uint64_t skipped[2], seen;
+            skipped[cmd->enc_kind == RN_ENC_COMPUTE]++;
+            if (++seen % 50000 == 0) RN_LOG("barrier: %llu engine barriers with nothing new before them (%llu in copies, %llu in dispatches)\n",
+                                            (unsigned long long)seen, (unsigned long long)skipped[0], (unsigned long long)skipped[1]);
+        }
         if (!dirty && !rn_all_barriers()) return;
         rn_count_site(cmd->enc_kind == RN_ENC_COMPUTE ? 3 : 4); rn_enc_barrier(cmd->enc, cmd->enc_kind);
         if (cmd->enc_kind == RN_ENC_COMPUTE) rn_block_flush(cmd, cmd->enc);   // (rn_image.m: block views the dispatches wrote)
@@ -217,12 +229,41 @@ void rn_cmd_end_pass(uint64_t token) {
     RnCmd *cmd = PTR(token);
     if (cmd && cmd->enc_kind == RN_ENC_RENDER) end_encoder(cmd);
 }
-// the engine closes a command buffer: held (per thread, in close order = submission order) until the engine submits,
-// as Vulkan runs nothing before vkQueueSubmit; the engine may still write the frame's data between the two.
+// the engine closes a command buffer: held until the engine submits it, as Vulkan runs nothing before vkQueueSubmit
+// (the engine may still write the frame's data between the two), and then committed in the order the submit lists
+// command buffers. The engine records them on its worker threads and submits them from another, in an order of its
+// own: committing them in the order they were closed ran a frame's draws before the work they read (culling, wind,
+// skinning) whenever a worker finished first, and the trees flew apart every other frame.
+// RT_RN_CLOSE_ORDER=1: the old way, each thread's in close order at its next submit (debugging).
+static bool close_order(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_CLOSE_ORDER") != NULL; return v; }
+static _Atomic uint64_t close_seq;
 #define PENDING_MAX 1024
 static __thread void *pending[PENDING_MAX];
 static __thread uint32_t npending;
+// RT_RN_TRANSFER_AT_SUBMIT=1: a transfer batch (rn_upload.m) and its fence signal wait for the next submit instead of
+// going to the GPU at once, ahead of work the engine submits before the batch's own vkQueueSubmit
+static struct { void *cb, *event; uint64_t v; } held[256]; static uint32_t nheld; static pthread_mutex_t held_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool transfer_at_submit(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_TRANSFER_AT_SUBMIT") != NULL; return v; }
+bool rn_transfer_hold(void *cb, void *event, uint64_t v) {
+    if (!transfer_at_submit()) return false;
+    pthread_mutex_lock(&held_mu);
+    bool ok = nheld < 256;
+    if (ok) { held[nheld].cb = cb; held[nheld].event = event; held[nheld].v = v; nheld++; }
+    pthread_mutex_unlock(&held_mu);
+    return ok;
+}
+static void commit_held(void) {
+    if (!nheld) return;
+    pthread_mutex_lock(&held_mu);
+    for (uint32_t i = 0; i < nheld; i++) {
+        { extern __thread int rn_commit_tag; rn_commit_tag = 5; rn_cb_commit(held[i].cb); rn_commit_tag = 0; }
+        if (held[i].event) rn_queue_signal(held[i].event, held[i].v);
+    }
+    nheld = 0;
+    pthread_mutex_unlock(&held_mu);
+}
 static void commit_pending(void) {
+    commit_held();
     for (uint32_t i = 0; i < npending; i++) { rn_cb_commit(pending[i]); pending[i] = NULL; }
     npending = 0;
 }
@@ -232,9 +273,15 @@ void rn_cmd_close(uint64_t token) {
     end_encoder(cmd);
     cmd_cb_leave(cmd, cmd->mtl);
     cmd->span = NULL;   // (the handlers' now)
+    cmd->close_seq = ++close_seq; cmd->close_thread = (void *)pthread_self();
     for (uint32_t i = 0; i <= cmd->nsegs; i++) {   // in the order recorded; the reference moves to the pending list
         void *cb = i < cmd->nsegs ? cmd->segs[i] : cmd->mtl;
         if (!cb) continue;
+        if (!close_order()) {
+            if (cmd->nclosed == cmd->cclosed) { cmd->cclosed = cmd->cclosed ? cmd->cclosed * 2 : 8; cmd->closed = realloc(cmd->closed, cmd->cclosed * sizeof *cmd->closed); }
+            cmd->closed[cmd->nclosed++] = cb;
+            continue;
+        }
         if (npending == PENDING_MAX) commit_pending();
         pending[npending++] = cb;
     }
@@ -333,6 +380,45 @@ static uint64_t submit(uint64_t fence, bool frame) {
 static uint64_t engine_submit(uint32_t count, uint64_t submits, uint64_t fence, bool frame) {
     commit_pending();
     const VkSubmitInfo *si = PTR(submits);
+    static _Atomic uint64_t n_cmds, n_other_thread, n_out_of_order;
+    {   // (debugging) waits on semaphore values no submit has signaled yet: Vulkan lets the signal come later
+        static _Atomic uint64_t waits, ahead; static _Atomic int said;
+        for (uint32_t i = 0; si && i < count; i++) {
+            const VkTimelineSemaphoreSubmitInfo *tl = NULL;
+            for (const VkBaseInStructure *n = si[i].pNext; n; n = n->pNext)
+                if (n->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) tl = (const void *)n;
+            for (uint32_t k = 0; k < si[i].waitSemaphoreCount; k++) {
+                RnSync *ws = (RnSync *)(uintptr_t)si[i].pWaitSemaphores[k];
+                if (!ws) continue;
+                uint64_t v = ws->timeline && tl && k < tl->waitSemaphoreValueCount ? tl->pWaitSemaphoreValues[k] : ws->next;
+                waits++;
+                if (v > ws->next) { ahead++; if (said++ < 20) RN_LOG("submit: waits for value %llu of a semaphore submitted up to %llu (%u command buffers; %llu of %llu waits so far)\n",
+                    (unsigned long long)v, (unsigned long long)ws->next, si[i].commandBufferCount, (unsigned long long)ahead, (unsigned long long)waits); }
+            }
+        }
+        if (waits && waits % 50000 == 0) RN_LOG("submit: %llu semaphore waits, %llu on values not submitted yet\n", (unsigned long long)waits, (unsigned long long)ahead);
+    }
+    for (uint32_t i = 0; si && i < count; i++) {   // the command buffers, in the order the submit lists them
+        const uint64_t *cbs = (const uint64_t *)(uintptr_t)si[i].pCommandBuffers;
+        static __thread uint64_t last_seq;
+        for (uint32_t j = 0; cbs && j < si[i].commandBufferCount; j++) {
+            RnCmd *cmd = PTR(cbs[j]);
+            if (!cmd) continue;
+            n_cmds++;
+            if (cmd->close_thread != (void *)pthread_self()) n_other_thread++;
+            if (cmd->close_seq < last_seq) n_out_of_order++;
+            last_seq = cmd->close_seq;
+            { extern void rn_stage_watch(RnCmd *, void *), rn_stage_submit(RnCmd *); rn_stage_submit(cmd); if (cmd->nclosed) rn_stage_watch(cmd, cmd->closed[cmd->nclosed - 1]); }
+            for (uint32_t k = 0; k < cmd->nclosed; k++) rn_cb_commit(cmd->closed[k]);
+            cmd->nclosed = 0; cmd->submits++;
+        }
+    }
+    if (n_cmds && n_cmds % 20000 < si->commandBufferCount + 1 && count) {
+        static _Atomic uint64_t said_at;
+        if (n_cmds / 20000 != said_at) { said_at = n_cmds / 20000;
+            RN_LOG("submit: %llu command buffers so far, %llu closed on another thread, %llu submitted before one closed earlier\n",
+                   (unsigned long long)n_cmds, (unsigned long long)n_other_thread, (unsigned long long)n_out_of_order); }
+    }
     for (uint32_t i = 0; si && i < count; i++) {
         const VkTimelineSemaphoreSubmitInfo *tl = NULL;
         for (const VkBaseInStructure *n = si[i].pNext; n; n = n->pNext)
