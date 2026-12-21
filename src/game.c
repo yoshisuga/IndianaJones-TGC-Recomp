@@ -28,4 +28,7 @@ const RtGame rt_game = {
     .cpu_avx2 = 1,
     // id Tech hides the cursor and re-centers it every frame
     .virtual_cursor = 1,
+    // Temporal anti-aliasing off (r_antialiasing 4 is the game's default): its resolve smears and flashes on this
+    // renderer (every other frame blurred, some frames one flat color) until that pass is fixed
+    .extra_args = (const char *const[]){ "+set", "r_antialiasing", "0", NULL },
 };
