@@ -1,0 +1,21 @@
+{
+  "name": "IndianaJonesandtheGreatCircle-Recomp",
+  "target": "win64",
+  "game_folder": "The Great Circle",
+  "game_file": "TheGreatCircle.exe",
+  "env_prefix": "INDIANAJONESANDTHEGREATCIRCLE",
+  "modules": [
+    {
+      "name": "oo2core_9_win64",
+      "file": "oo2core_9_win64.dll"
+    },
+    {
+      "name": "bink2w64",
+      "file": "bink2w64.dll"
+    },
+    {
+      "name": "nrd",
+      "file": "NRD.dll"
+    }
+  ]
+}

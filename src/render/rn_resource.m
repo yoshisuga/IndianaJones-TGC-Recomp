@@ -1,0 +1,604 @@
+#include <pthread.h>
+#include <stdatomic.h>
+// Memory, buffers, command pools / buffers (as objects), fences and semaphores.
+//
+// Memory (Apple GPUs: unified memory):
+//   RN_MEM_SHARED / RN_MEM_CACHED   one shared MTLBuffer; vkMapMemory hands the engine its contents (guest pointers are
+//                                   host pointers), so uploads are the engine's own memcpys, with nothing to flush
+//   RN_MEM_PRIVATE                  a placement MTLHeap: buffers and images the engine binds at offsets in one allocation
+//                                   are placed at those offsets, so the aliasing its transient targets rely on is real
+// A VkBuffer is an MTLBuffer and an offset: the shared allocation's buffer (offset = bind offset), or a buffer placed in
+// the heap (offset 0).
+//
+// Fences and semaphores are MTLSharedEvents. A submission signals value v on its command buffer; a fence is signaled
+// when the event reaches the value of its last submission.
+#import <Metal/Metal.h>
+#include "rn.h"
+#include "rn_objects.h"
+#include "rn_mtl.h"
+
+// ---------------- memory ----------------
+// Sparse buffers (the engine's geometry, staging and shader binding table pools, 1.8 GB of address space in a level):
+// Metal 4 placement sparse buffers, whose pages are the engine's own memory where it binds some (vkQueueBindSparse)
+// and one shared page of zeros everywhere else. So every address in them is real memory: an unmapped page faults the
+// GPU, which Vulkan's don't. RT_RN_SPARSE_WHOLE=1: backed whole by memory of ours instead, next to the engine's, which
+// then goes unused.
+typedef struct { void *mtl; uint64_t pages; RnMemory **mem; } SparseMap;   // mem: the memory bound at each page, or NULL
+static SparseMap sparse_maps[16];
+int rn_nsparse;
+static void *sparse_zero;   // id<MTLHeap>: the page of zeros
+static _Atomic int64_t sparse_bound;   // pages of the engine's memory mapped now
+static pthread_mutex_t sparse_mu = PTHREAD_MUTEX_INITIALIZER;
+static SparseMap *sparse_map(void *mtl) {
+    for (int i = 0; i < 16; i++) if (sparse_maps[i].mtl == mtl) return &sparse_maps[i];
+    return NULL;
+}
+// logs a use of pages the engine hasn't bound: what is written there lands in the shared page or is lost
+void rn_sparse_check_(void *mtl, uint64_t off, uint64_t size, const char *what) {
+    static _Atomic int said;
+    if (!mtl || !size || said >= 100 || !sparse_map(mtl)) return;
+    pthread_mutex_lock(&sparse_mu);
+    SparseMap *m = sparse_map(mtl);
+    if (m && !(off == 0 && size >= m->pages * RN_SPARSE_PAGE)) {   // the whole buffer: the engine indexes into bound pages
+        uint64_t p0 = off / RN_SPARSE_PAGE, p1 = MIN((off + size - 1) / RN_SPARSE_PAGE, m->pages - 1), miss = 0, first = 0;
+        for (uint64_t p = p0; p <= p1; p++) if (!m->mem[p]) { if (!miss++) first = p; }
+        if (miss && said++ < 100)
+            RN_LOG("sparse: %s uses unbound pages of buffer %d: 0x%llx + 0x%llx (%llu of %llu pages unbound, first at 0x%llx)\n", what,
+                   (int)(m - sparse_maps), (unsigned long long)off, (unsigned long long)size, (unsigned long long)miss,
+                   (unsigned long long)(p1 - p0 + 1), (unsigned long long)(first * RN_SPARSE_PAGE));
+    }
+    pthread_mutex_unlock(&sparse_mu);
+}
+static bool rn_sparse(void) {
+    static int on = -1;
+    if (on < 0) {
+        rn_mtl_init();   // (the queue the pages are mapped on)
+        on = rn_mtl_queue4() && !getenv("RT_RN_SPARSE_WHOLE");
+    }
+    return on;
+}
+// The queue's mapping updates don't wait for the command buffers committed before them: a page taken away could still
+// be written by one, and the write would land in the page of zeros. So an update that replaces the engine's memory
+// comes after everything committed so far (the engine's own semaphores say no more than that on one queue).
+static void sparse_after_queue(id<MTL4CommandQueue> q) {
+    static id<MTLSharedEvent> event;
+    static uint64_t value;
+    if (!event) event = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newSharedEvent];
+    value++;
+    [q signalEvent:event value:value];
+    [q waitForEvent:event value:value];
+}
+// pages [first, first + count) of a sparse buffer -> the engine's memory from 'at' (a page number in its heap), or the
+// page of zeros (mem NULL). ordered: the caller's updates already come after the work committed before them.
+// Under sparse_mu.
+static void sparse_pages(SparseMap *s, uint64_t first, uint64_t count, RnMemory *mem, uint64_t at, bool *ordered) {
+    id<MTL4CommandQueue> q = RN_OBJ(id<MTL4CommandQueue>, rn_mtl_queue4());
+    id<MTLBuffer> b = RN_OBJ(id<MTLBuffer>, s->mtl);
+    if (first >= s->pages) return;
+    count = MIN(count, s->pages - first);
+    bool replaces = false;
+    for (uint64_t p = first; p < first + count; p++) {
+        replaces |= s->mem[p] != NULL;
+        sparse_bound += (mem != NULL) - (s->mem[p] != NULL);
+        s->mem[p] = mem;
+    }
+    if (replaces && !*ordered) {
+        sparse_after_queue(q);
+        *ordered = true;
+    }
+    if (mem) {
+        MTL4UpdateSparseBufferMappingOperation op = {
+            .mode = MTLSparseTextureMappingModeMap, .bufferRange = NSMakeRange(first, count), .heapOffset = at };
+        [q updateBufferMappings:b heap:RN_OBJ(id<MTLHeap>, mem->heap) operations:&op count:1];
+        return;
+    }
+    MTL4UpdateSparseBufferMappingOperation *ops = calloc(count, sizeof *ops);   // (the same page again and again: one each)
+    for (uint64_t k = 0; k < count; k++) {
+        ops[k] = (MTL4UpdateSparseBufferMappingOperation){
+            .mode = MTLSparseTextureMappingModeMap, .bufferRange = NSMakeRange(first + k, 1), .heapOffset = 0 };
+    }
+    [q updateBufferMappings:b heap:RN_OBJ(id<MTLHeap>, sparse_zero) operations:ops count:count];
+    free(ops);
+}
+// the page of zeros, cleared before anything can read it. Under sparse_mu.
+static bool sparse_zero_page(id<MTLDevice> dev) {
+    if (sparse_zero) return true;
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypePlacement;
+    hd.storageMode = MTLStorageModePrivate;
+    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+    hd.size = RN_SPARSE_PAGE;
+    id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+    id<MTLBuffer> all = [h newBufferWithLength:RN_SPARSE_PAGE options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked offset:0];
+    if (!all) return false;
+    sparse_zero = RN_RETAIN(h);
+    rn_resident(sparse_zero, true);
+    rn_resident_commit();
+    void *cb = rn_cb_new();
+    id<MTL4ComputeCommandEncoder> e = (__bridge_transfer id<MTL4ComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
+    [e fillBuffer:all range:NSMakeRange(0, RN_SPARSE_PAGE) value:0];
+    [e endEncoding];
+    rn_cb_done(cb, ^(double start, double end, NSError *error) { (void)all; });   // (kept until the clear has run)
+    rn_cb_commit(cb);
+    return true;
+}
+// Reads the page of zeros back (every 60 frames, rn_frame.m) and logs it if something wrote there: a shader that writes
+// to pages the engine hasn't bound, which no check on the CPU can see, and which every other unbound address then reads.
+void rn_sparse_zero_check(void) {
+    static id<MTLBuffer> zeros, back;
+    static _Atomic int busy, said;
+    if (!sparse_zero || said >= 10 || atomic_exchange(&busy, 1)) return;
+    if (!back) {
+        id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+        zeros = [RN_OBJ(id<MTLHeap>, sparse_zero) newBufferWithLength:RN_SPARSE_PAGE options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked offset:0];
+        back = [dev newBufferWithLength:RN_SPARSE_PAGE options:MTLResourceStorageModeShared];
+        rn_resident((__bridge void *)back, true);
+        rn_resident_commit();
+    }
+    void *cb = rn_cb_new();
+    id<MTL4ComputeCommandEncoder> e = (__bridge_transfer id<MTL4ComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
+    // (the writes came through other addresses of the same page: the caches have to be flushed for them to show here)
+    [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+    [e copyFromBuffer:zeros sourceOffset:0 toBuffer:back destinationOffset:0 size:RN_SPARSE_PAGE];
+    [e endEncoding];
+    rn_cb_done(cb, ^(double start, double end, NSError *error) {
+        const uint32_t *w = back.contents;
+        uint32_t first = 0, n = 0;
+        for (uint32_t i = 0; i < RN_SPARSE_PAGE / 4; i++) if (w[i] && !n++) first = i;
+        if (n && said++ < 10) RN_LOG("sparse: the page of zeros has %u words written, the first at 0x%x: %08x %08x %08x %08x\n", n, first * 4,
+                                     w[first], w[MIN(first + 1, 16383u)], w[MIN(first + 2, 16383u)], w[MIN(first + 3, 16383u)]);
+        atomic_store(&busy, 0);
+    });
+    rn_cb_commit(cb);
+}
+// a sparse buffer with every page on the page of zeros; nil: no room for one
+static id<MTLBuffer> sparse_buffer(id<MTLDevice> dev, uint64_t size, MTLResourceOptions options) {
+    uint64_t length = (size + RN_SPARSE_PAGE - 1) & ~(uint64_t)(RN_SPARSE_PAGE - 1);
+    id<MTLBuffer> b = nil;
+    pthread_mutex_lock(&sparse_mu);
+    SparseMap *s = sparse_map(NULL);
+    if (s && sparse_zero_page(dev)) b = [dev newBufferWithLength:length options:options placementSparsePageSize:MTLSparsePageSize64];
+    if (b) {
+        rn_resident((__bridge void *)b, true);
+        rn_resident_commit();
+        s->pages = length / RN_SPARSE_PAGE;
+        s->mem = calloc(s->pages, sizeof *s->mem);
+        bool ordered = true;   // (nothing uses it yet)
+        s->mtl = (__bridge void *)b;
+        rn_nsparse++;
+        sparse_pages(s, 0, s->pages, NULL, 0, &ordered);
+    }
+    pthread_mutex_unlock(&sparse_mu);
+    return b;
+}
+// memory the engine frees while its pages are still mapped somewhere: back to the page of zeros
+static void sparse_forget(RnMemory *mem) {
+    if (!rn_nsparse || !mem->heap) return;
+    pthread_mutex_lock(&sparse_mu);
+    bool ordered = false;
+    for (int i = 0; i < 16; i++) {
+        SparseMap *s = &sparse_maps[i];
+        for (uint64_t p = 0; s->mtl && p < s->pages; p++) if (s->mem[p] == mem) sparse_pages(s, p, 1, NULL, 0, &ordered);
+    }
+    pthread_mutex_unlock(&sparse_mu);
+}
+// The address the engine gets for a sparse buffer whose Metal buffer is put off (rn_buffer_back): in a range no Metal
+// address is in, turned into the real one where it is used (the shader binding table's, at vkCmdTraceRaysKHR).
+#define RN_FAKE_BASE (1ull << 62)
+static RnBuffer *fakes[16];
+uint64_t rn_addr_real(uint64_t a) {
+    if (a < RN_FAKE_BASE || a >= RN_FAKE_BASE + (16ull << 40)) return a;
+    RnBuffer *b = fakes[(a - RN_FAKE_BASE) >> 40];
+    return b && b->mtl ? RN_OBJ(id<MTLBuffer>, b->mtl).gpuAddress + (a & ((1ull << 40) - 1)) : 0;
+}
+static _Atomic uint64_t mem_total;
+// memory, for the log (rn_mem_report): the engine's allocations by kind, what is placed in its heaps, our own textures
+_Atomic int64_t rn_mem_heap, rn_mem_shared, rn_mem_placed_img, rn_mem_placed_buf, rn_mem_own_tex, rn_mem_own_buf;
+void rn_mem_report(void) {
+    RN_LOG("memory: engine heaps %.0f MB (images placed in them %.0f MB, buffers %.0f MB), engine shared %.0f MB, "
+           "textures of our own %.0f MB, buffers of our own %.0f MB; %.0f MB of the heaps mapped in sparse buffers\n", rn_mem_heap / 1048576.0, rn_mem_placed_img / 1048576.0,
+           rn_mem_placed_buf / 1048576.0, rn_mem_shared / 1048576.0, rn_mem_own_tex / 1048576.0, rn_mem_own_buf / 1048576.0,
+           sparse_bound * (double)RN_SPARSE_PAGE / 1048576.0);
+}
+
+// vkAllocateMemory(device, VkMemoryAllocateInfo*, alloc, *memory)
+void I_vulkan_1_dll_vkAllocateMemory(CPU *c) {
+    const VkMemoryAllocateInfo *ai = PTR(A1);
+    id<MTLDevice> d = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+    RnMemory *m = calloc(1, sizeof *m);
+    m->size = ai->allocationSize; m->type = ai->memoryTypeIndex;
+    if (m->type == RN_MEM_PRIVATE) {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        hd.size = ai->allocationSize;
+        if (rn_sparse()) hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;   // its pages may back a sparse buffer
+        uint64_t t0_rn_cost_heap = rn_now();
+    id<MTLHeap> h = [d newHeapWithDescriptor:hd];
+    rn_cost(RN_COST_HEAP, t0_rn_cost_heap);
+        if (!h) { free(m); RN_LOG("vkAllocateMemory: no heap of %llu bytes\n", (unsigned long long)ai->allocationSize); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
+        m->heap = RN_RETAIN(h);
+        rn_resident(m->heap, true);
+    } else {
+        id<MTLBuffer> b = [d newBufferWithLength:ai->allocationSize
+                                         options:MTLResourceStorageModeShared |
+                                                 (m->type == RN_MEM_SHARED ? MTLResourceCPUCacheModeWriteCombined : 0) |
+                                                 MTLResourceHazardTrackingModeUntracked];
+        if (!b) { free(m); RN_LOG("vkAllocateMemory: no buffer of %llu bytes\n", (unsigned long long)ai->allocationSize); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
+        m->buffer = RN_RETAIN(b); m->map = b.contents;
+        rn_resident(m->buffer, true);
+    }
+    uint64_t t = mem_total += ai->allocationSize;
+    if (m->heap) rn_mem_heap += ai->allocationSize; else rn_mem_shared += ai->allocationSize;
+    RN_TRACE("vkAllocateMemory: type %u, %llu bytes (total %.1f MiB)\n", m->type, (unsigned long long)ai->allocationSize, t / 1048576.0);
+    *(uint64_t *)PTR(A3) = RN_TOKEN(m);
+    RET(VK_SUCCESS);
+}
+// vkFreeMemory(device, memory, alloc)
+void I_vulkan_1_dll_vkFreeMemory(CPU *c) {
+    RnMemory *m = PTR(A1);
+    if (!m) return;
+    mem_total -= m->size;
+    sparse_forget(m);
+    if (m->heap) rn_mem_heap -= m->size; else rn_mem_shared -= m->size;
+    { extern void rn_bda_forget(void *); rn_bda_forget(m->buffer); }   // (its device addresses name nothing from here)
+    rn_defer_retire(m->buffer); rn_defer_retire(m->heap);   // command buffers don't keep them alive
+    free(m);
+}
+// vkMapMemory(device, memory, offset, size, flags, **data)
+void I_vulkan_1_dll_vkMapMemory(CPU *c) {
+    RnMemory *m = PTR(A1);
+    if (!m || !m->map) { RET(VK_ERROR_MEMORY_MAP_FAILED); return; }
+    *(uint64_t *)PTR(AN(5)) = (uint64_t)(uintptr_t)m->map + A2;
+    RET(VK_SUCCESS);
+}
+void I_vulkan_1_dll_vkUnmapMemory(CPU *c) { }
+
+// ---------------- buffers ----------------
+// vkCreateBuffer(device, VkBufferCreateInfo*, alloc, *buffer)
+void I_vulkan_1_dll_vkCreateBuffer(CPU *c) {
+    const VkBufferCreateInfo *ci = PTR(A1);
+    RnBuffer *b = calloc(1, sizeof *b);
+    b->size = ci->size; b->usage = ci->usage;
+    b->sparse_binding = (ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0;
+    if ((ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) && !getenv("RT_RN_NO_SPARSE")) {
+        id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+        MTLResourceOptions o = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+        id<MTLBuffer> mb = nil;
+        if (rn_sparse()) mb = sparse_buffer(dev, ci->size, o);
+        b->sparse = mb != nil;
+        // Backed whole, a buffer costs its whole size once it is resident, bound or not: it becomes resident with
+        // the engine's first bind into it (rn_buffer_back). The shader binding table (512 MB, made with ray tracing
+        // off too and then never bound into) is only read through its address and written after a bind: its Metal
+        // buffer is not even made before one of those.
+        // Opt-in only (RT_RN_SPARSE_LATER=1): until that buffer exists the engine holds an address of our own for
+        // it, which only the ray tracing code translates (rn_addr_real). id Tech 8 hands this buffer's address
+        // (768 MB, storage + device address + binding table usage) to ordinary draw shaders in their push constants
+        // (prezdraw reads its view constants through it): the made-up address faults the GPU. Made at once, the
+        // address the engine gets is real.
+        bool later = !mb && (ci->usage & VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR) && getenv("RT_RN_SPARSE_LATER");
+        if (!mb && !later) mb = [dev newBufferWithLength:ci->size options:o];
+        if (mb) { b->mtl = RN_RETAIN(mb); b->unres = !b->sparse; }
+        // resident from the start (not at the engine's first bind): a shader that reads it before then would fault
+        if (mb && b->unres && !later) { extern void rn_buffer_back(RnBuffer *); rn_buffer_back(b); }
+        if (later) {   // (the engine asks for its address at once: one of our own until there is a buffer)
+            b->unres = true;
+            pthread_mutex_lock(&sparse_mu);
+            for (int i = 0; i < 16; i++) if (!fakes[i]) { fakes[i] = b; b->fake = RN_FAKE_BASE + ((uint64_t)i << 40); break; }
+            pthread_mutex_unlock(&sparse_mu);
+            if (!b->fake) { later = false; mb = [dev newBufferWithLength:ci->size options:o]; if (mb) b->mtl = RN_RETAIN(mb); }
+        }
+        RN_LOG("vkCreateBuffer: sparse buffer of %llu MB %s (usage 0x%x)\n", (unsigned long long)(ci->size >> 20),
+               later ? "made when the engine first uses it" : !mb ? "- FAILED" : b->sparse ? "on the engine's own memory, where it binds some" : "backed whole", ci->usage);
+    }
+    *(uint64_t *)PTR(A3) = RN_TOKEN(b);
+    RET(VK_SUCCESS);
+}
+void rn_bda_forget(void *mtl);
+void I_vulkan_1_dll_vkDestroyBuffer(CPU *c) { RnBuffer *b = PTR(A1);
+    if (b) { extern void rn_ind_forget(RnBuffer *); rn_ind_forget(b); }
+    if (b && b->fake) { pthread_mutex_lock(&sparse_mu); fakes[(b->fake - RN_FAKE_BASE) >> 40] = NULL; pthread_mutex_unlock(&sparse_mu); }
+    if (b && b->mem && b->mem->heap && b->mtl) rn_mem_placed_buf -= b->size;
+    if (b && !b->mem && b->mtl && !b->sparse && !b->unres) rn_mem_own_buf -= RN_OBJ(id<MTLBuffer>, b->mtl).length;
+    if (b && !b->mem && b->mtl && b->unres) { rn_bda_forget(b->mtl); rn_defer_release(b->mtl); b->mtl = NULL; }   // (never resident)
+    if (b && b->sparse) { pthread_mutex_lock(&sparse_mu); SparseMap *m = sparse_map(b->mtl); if (m) { for (uint64_t p = 0; p < m->pages; p++) sparse_bound -= m->mem[p] != NULL; free(m->mem); *m = (SparseMap){0}; rn_nsparse--; } pthread_mutex_unlock(&sparse_mu); }
+    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); rn_defer_retire(b->mtl); b->mtl = NULL; } if (b->mem && b->mem->heap) rn_bda_forget(b->mtl); if (b->mem && b->mem->heap) { rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; free(b); } }
+// vkGetBufferMemoryRequirements(device, buffer, VkMemoryRequirements*): any memory type; 256-byte alignment covers
+// constant, storage and texel buffer offsets on Apple GPUs
+void I_vulkan_1_dll_vkGetBufferMemoryRequirements(CPU *c) {
+    RnBuffer *b = PTR(A1);
+    VkMemoryRequirements *r = PTR(A2);
+    r->size = (b->size + 255) & ~255ull;
+    r->alignment = 256;
+    r->memoryTypeBits = (1u << RN_MEM_TYPES) - 1;
+    if (b->sparse_binding) {   // bound in whole pages: a sparse buffer's alignment is its page size, which id Tech 8
+        // binds in (256-byte pages would take millions of binds), even where the buffer is backed whole
+        r->size = (b->size + RN_SPARSE_PAGE - 1) & ~(uint64_t)(RN_SPARSE_PAGE - 1);
+        r->alignment = RN_SPARSE_PAGE;
+        if (b->sparse) r->memoryTypeBits = 1u << RN_MEM_PRIVATE;
+    }
+}
+// vkBindBufferMemory(device, buffer, memory, offset)
+void I_vulkan_1_dll_vkBindBufferMemory(CPU *c) {
+    RnBuffer *b = PTR(A1); RnMemory *m = PTR(A2); VkDeviceSize off = A3;
+    b->mem = m;
+    if (m->heap) {
+        id<MTLBuffer> mb = [RN_OBJ(id<MTLHeap>, m->heap) newBufferWithLength:b->size options:MTLResourceStorageModePrivate offset:off];
+        if (!mb) { RN_LOG("vkBindBufferMemory: placing %llu bytes at %llu failed\n", (unsigned long long)b->size, (unsigned long long)off); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
+        b->mtl = RN_RETAIN(mb); b->offset = 0; b->heap_off = off; rn_mem_placed_buf += b->size;
+    } else {
+        b->mtl = m->buffer; b->offset = off;   // borrowed: the memory owns it
+    }
+    RET(VK_SUCCESS);
+}
+
+// a sparse buffer backed whole is in use (the engine's first bind into it, or its address asked for): made if it was
+// put off, and resident from here on
+void rn_buffer_back(RnBuffer *b) {
+    if (!b || !b->unres) return;
+    pthread_mutex_lock(&sparse_mu);
+    if (b->unres) {
+        if (!b->mtl) {
+            id<MTLBuffer> mb = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:b->size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+            if (mb) b->mtl = RN_RETAIN(mb);
+        }
+        if (b->mtl) {
+            b->unres = false; rn_resident(b->mtl, true); rn_resident_commit(); rn_mem_own_buf += RN_OBJ(id<MTLBuffer>, b->mtl).length;
+            RN_LOG("sparse(whole): the %llu MB buffer is in use: resident now\n", (unsigned long long)(b->size >> 20));
+        } else RN_LOG("sparse(whole): no memory for the %llu MB buffer\n", (unsigned long long)(b->size >> 20));
+    }
+    pthread_mutex_unlock(&sparse_mu);
+}
+
+// Buffer page binds become mapping updates on the Metal 4 queue, in order with the command buffers committed so far.
+// The engine lists its binds in the transfer function and passes the same array to vkQueueBindSparse once that returns;
+// rn_transfer_run makes them itself, ahead of its copies, and the call is left with nothing to do (bound_already).
+static __thread const void *bound_already[4];
+static void sparse_bind(const VkSparseBufferMemoryBindInfo *bb, uint32_t n) {
+    id<MTL4CommandQueue> q = RN_OBJ(id<MTL4CommandQueue>, rn_mtl_queue4());
+    static int said;
+    bool ordered = false;   // (sparse_pages)
+    for (uint32_t j = 0; j < n; j++) {
+        RnBuffer *b = PTR((uint64_t)bb[j].buffer);
+        const VkSparseMemoryBind *mb = PTR((uint64_t)(uintptr_t)bb[j].pBinds);
+        for (uint32_t k = 0; k < bb[j].bindCount; k++) {
+            RnMemory *m = PTR((uint64_t)mb[k].memory);
+            if (b && !b->sparse && m) rn_buffer_back(b);
+            if (b && !b->sparse) {   // debugging: what the engine binds into a sparse buffer we back whole
+                static struct { void *b, *m; uint64_t r, mo, sz; } live[4096]; static uint32_t nl; static uint64_t nb, nun, nmoved, nrebound, nshared, bytes; static int lg;
+                uint64_t r = mb[k].resourceOffset, sz = mb[k].size, mo = mb[k].memoryOffset;
+                pthread_mutex_lock(&sparse_mu);
+                bool moved = false, rebound = false;
+                for (uint32_t t = 0; t < nl;) {
+                    bool same_range = live[t].b == b && live[t].r < r + sz && r < live[t].r + live[t].sz;
+                    bool same_mem = m && live[t].m == m && live[t].mo < mo + sz && mo < live[t].mo + live[t].sz;
+                    if (same_mem && !(live[t].b == b && live[t].r - live[t].mo == r - mo)) moved = true;   // that memory was mapped elsewhere
+                    if (same_range) { if (m && live[t].m && (live[t].m != m || live[t].r - live[t].mo != r - mo)) rebound = true; live[t] = live[--nl]; } else t++;
+                }
+                if (m) { if (nl < 4096) live[nl++] = (typeof(live[0])){b, m, r, mo, sz}; nb++; bytes += sz; nshared += !m->heap; } else nun++;
+                nmoved += moved; nrebound += rebound;
+                if (lg < 24 && (moved || rebound || !m || (m && !m->heap) || lg < 6)) { lg++;
+                    RN_LOG("sparse(whole): buffer %p (%llu MB) %s 0x%llx + 0x%llx <- memory %p (%s, %llu MB) at 0x%llx%s%s\n", (void *)b, (unsigned long long)(b->size >> 20), m ? "bind" : "unbind",
+                           (unsigned long long)r, (unsigned long long)sz, (void *)m, !m ? "-" : m->heap ? "heap" : "shared/mapped", m ? (unsigned long long)(m->size >> 20) : 0, (unsigned long long)mo,
+                           moved ? " MOVED (memory was mapped elsewhere)" : "", rebound ? " REBOUND (range had other memory)" : ""); }
+                if ((nb + nun) % 500 == 0) RN_LOG("sparse(whole): %llu binds (%.1f MB, %llu of shared/mapped memory), %llu unbinds, %llu moved, %llu rebound; %u ranges live\n",
+                    (unsigned long long)nb, bytes / 1048576.0, (unsigned long long)nshared, (unsigned long long)nun, (unsigned long long)nmoved, (unsigned long long)nrebound, nl);
+                pthread_mutex_unlock(&sparse_mu);
+            }
+            if (!b || !b->sparse || !q) continue;   // backed whole: nothing to do
+            uint64_t r = mb[k].resourceOffset, sz = mb[k].size, mo = mb[k].memoryOffset;
+            if (r % RN_SPARSE_PAGE || mo % RN_SPARSE_PAGE || (m && !m->heap)) {
+                if (said++ < 20) RN_LOG("vkQueueBindSparse: bind at 0x%llx (memory 0x%llx, type %u) not page aligned or not a heap: skipped\n",
+                                        (unsigned long long)r, (unsigned long long)mo, m ? m->type : 99);
+                continue;
+            }
+            pthread_mutex_lock(&sparse_mu);
+            SparseMap *s = sparse_map(b->mtl);
+            if (s) sparse_pages(s, r / RN_SPARSE_PAGE, (sz + RN_SPARSE_PAGE - 1) / RN_SPARSE_PAGE, m, mo / RN_SPARSE_PAGE, &ordered);
+            pthread_mutex_unlock(&sparse_mu);
+        }
+    }
+}
+void rn_sparse_bind(const void *binds, uint32_t n) {
+    sparse_bind(binds, n);
+    static __thread uint32_t next;
+    bound_already[next++ % 4] = binds;
+}
+
+// vkQueueBindSparse(queue, count, VkBindSparseInfo*, fence). One queue: the semaphores need nothing.
+void I_vulkan_1_dll_vkQueueBindSparse(CPU *c) {
+    uint32_t n = (uint32_t)A1; const VkBindSparseInfo *bi = PTR(A2); RnSync *f = PTR(A3);
+    for (uint32_t i = 0; i < n; i++) {
+        bool done = false;
+        for (int k = 0; k < 4; k++) {
+            if (!bi[i].pBufferBinds || bound_already[k] != (const void *)bi[i].pBufferBinds) continue;
+            bound_already[k] = NULL;   // (the engine frees the array after the call)
+            done = true;
+        }
+        if (!done) sparse_bind(bi[i].pBufferBinds, bi[i].bufferBindCount);
+        if (bi[i].imageOpaqueBindCount || bi[i].imageBindCount) { static int si; if (!si++) RN_LOG("vkQueueBindSparse: image binds ignored\n"); }
+    }
+    if (f) { uint64_t v = ++f->next; rn_queue_signal(f->event, v); f->target = v; }
+    RET(VK_SUCCESS);
+}
+
+// ---------------- command pools and buffers ----------------
+// The engine allocates its command buffers once and re-records them (no free, no pool reset). Recording into Metal
+// is the next milestone; for now they are objects the engine can hold.
+void I_vulkan_1_dll_vkCreateCommandPool(CPU *c) {
+    const VkCommandPoolCreateInfo *ci = PTR(A1);
+    RnCmdPool *p = calloc(1, sizeof *p); p->family = ci->queueFamilyIndex;
+    *(uint64_t *)PTR(A3) = RN_TOKEN(p);
+    RET(VK_SUCCESS);
+}
+void I_vulkan_1_dll_vkDestroyCommandPool(CPU *c) { free(PTR(A1)); }
+// vkAllocateCommandBuffers(device, VkCommandBufferAllocateInfo*, VkCommandBuffer*)
+void I_vulkan_1_dll_vkAllocateCommandBuffers(CPU *c) {
+    const VkCommandBufferAllocateInfo *ai = PTR(A1);
+    uint64_t *out = PTR(A2);
+    for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
+        RnCmd *cb = calloc(1, sizeof *cb);
+        cb->pool = (RnCmdPool *)(uintptr_t)ai->commandPool; cb->level = ai->level;
+        out[i] = RN_TOKEN(cb);
+    }
+    RET(VK_SUCCESS);
+}
+
+// ---------------- fences and semaphores ----------------
+static RnSync *sync_new(bool fence, bool signaled) {
+    RnSync *s = calloc(1, sizeof *s);
+    s->event = RN_RETAIN([RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newSharedEvent]);
+    s->fence = fence;
+    s->target = signaled ? 0 : UINT64_MAX;
+    s->magic = 0x434e5953u;
+    return s;
+}
+void I_vulkan_1_dll_vkCreateFence(CPU *c) {
+    const VkFenceCreateInfo *ci = PTR(A1);
+    *(uint64_t *)PTR(A3) = RN_TOKEN(sync_new(true, ci->flags & VK_FENCE_CREATE_SIGNALED_BIT));
+    RET(VK_SUCCESS);
+}
+// A semaphore is a shared event. id Tech 8 paces its frames with timeline semaphores (VkSemaphoreTypeCreateInfo):
+// the event's value is the timeline's, starting at the initial value; submits signal it (rn_engine_submit, rn_frame.m)
+// and the engine reads or waits for it on the CPU.
+void I_vulkan_1_dll_vkCreateSemaphore(CPU *c) {
+    const VkSemaphoreCreateInfo *ci = PTR(A1);
+    RnSync *s = sync_new(false, false);
+    for (const VkBaseInStructure *n = ci->pNext; n; n = n->pNext)
+        if (n->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+            const VkSemaphoreTypeCreateInfo *t = (const void *)n;
+            if (t->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
+                s->timeline = true;
+                s->next = t->initialValue;
+                RN_OBJ(id<MTLSharedEvent>, s->event).signaledValue = t->initialValue;
+            }
+        }
+    *(uint64_t *)PTR(A3) = RN_TOKEN(s);
+    RET(VK_SUCCESS);
+}
+// vkGetSemaphoreCounterValue(device, semaphore, *value)
+void I_vulkan_1_dll_vkGetSemaphoreCounterValue(CPU *c) {
+    RnSync *s = PTR(A1);
+    *(uint64_t *)PTR(A2) = s ? RN_OBJ(id<MTLSharedEvent>, s->event).signaledValue : 0;
+    RET(VK_SUCCESS);
+}
+// What the engine's blocking semaphore waits are for (logged every 5 seconds): the value waited for against the
+// value signaled so far and the newest one a submit will signal, and who waits (the guest code on its stack).
+static void wait_note(CPU *c, RnSync *s, uint64_t value) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint64_t pc[4]; RnSync *s; uint32_t n; uint64_t behind, age; } e[32]; static uint32_t ne; static uint64_t last;
+    uint64_t pc[4] = {0}; uint32_t k = 0;
+    const uint64_t *sp = PTR(c->rsp);
+    for (uint32_t i = 1; i < 96 && k < 4; i++) if (sp[i] > 0x140001000ull && sp[i] < 0x144000000ull) pc[k++] = sp[i];
+    uint64_t sig = RN_OBJ(id<MTLSharedEvent>, s->event).signaledValue, next = s->next;
+    pthread_mutex_lock(&mu);
+    uint32_t i = 0; while (i < ne && (e[i].s != s || memcmp(e[i].pc, pc, sizeof pc))) i++;
+    if (i == ne && ne < 32) { memset(&e[ne], 0, sizeof e[0]); memcpy(e[ne].pc, pc, sizeof pc); e[ne].s = s; ne++; }
+    if (i < ne) { e[i].n++; e[i].behind += value - sig; e[i].age += next >= value ? next - value : 0; }
+    uint64_t now = rn_now();
+    if (!last) last = now;
+    if (now - last > 5000000000ull) {
+        for (uint32_t j = 0; j < ne; j++) if (e[j].n)
+            RN_LOG("semaphore waits: %u in 5 s on %p: on average %.2f values ahead of what was signaled, %.2f behind the newest submitted; guest stack %llx %llx %llx %llx\n",
+                   e[j].n, (void *)e[j].s, (double)e[j].behind / e[j].n, (double)e[j].age / e[j].n, (unsigned long long)e[j].pc[0], (unsigned long long)e[j].pc[1],
+                   (unsigned long long)e[j].pc[2], (unsigned long long)e[j].pc[3]);
+        ne = 0; last = now;
+    }
+    pthread_mutex_unlock(&mu);
+}
+// vkWaitSemaphores(device, VkSemaphoreWaitInfo*, timeout ns): all of them, or any (VK_SEMAPHORE_WAIT_ANY_BIT)
+void I_vulkan_1_dll_vkWaitSemaphores(CPU *c) {
+    const VkSemaphoreWaitInfo *wi = PTR(A1);
+    uint64_t timeout = A2, start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bool any = wi->flags & VK_SEMAPHORE_WAIT_ANY_BIT;
+    bool noted = false;
+    for (;;) {
+        uint32_t done = 0, first_open = UINT32_MAX;
+        for (uint32_t i = 0; i < wi->semaphoreCount; i++) {
+            RnSync *s = (RnSync *)(uintptr_t)wi->pSemaphores[i];
+            if (!s || RN_OBJ(id<MTLSharedEvent>, s->event).signaledValue >= wi->pValues[i]) done++;
+            else if (first_open == UINT32_MAX) first_open = i;
+        }
+        if (any ? done > 0 || !wi->semaphoreCount : done == wi->semaphoreCount) { RET(VK_SUCCESS); return; }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - start >= timeout) { RET(VK_TIMEOUT); return; }
+        uint64_t left_ms = (timeout - (now - start)) / 1000000;
+        RnSync *s = (RnSync *)(uintptr_t)wi->pSemaphores[first_open];
+        if (!noted) { noted = true; wait_note(c, s, wi->pValues[first_open]); }
+        uint64_t t0_w = rn_now();
+        [RN_OBJ(id<MTLSharedEvent>, s->event) waitUntilSignaledValue:wi->pValues[first_open] timeoutMS:left_ms < 2 ? left_ms : 2];
+        rn_wait_add(RN_WAIT_SEMAPHORE, rn_now() - t0_w);
+    }
+}
+// A handle that is not a live fence or semaphore is not freed. At shutdown the engine walks a per-image array of
+// its swap chain (+0xb0) that this renderer's swap chain never fills with semaphores, and hands what it finds there
+// to vkDestroySemaphore: releasing that as an event crashed the game as it quit.
+#define SYNC_MAGIC 0x434e5953u   // 'SYNC'
+static void sync_free(RnSync *s, const char *what, CPU *c) {
+    if (!s) return;
+    if (s->magic != SYNC_MAGIC) {
+        static int said; if (said++ < 8) RN_LOG("%s: %p is not a live handle, called from %llx: ignored\n", what, (void *)s, (unsigned long long)rd64(c->rsp));
+        return;
+    }
+    s->magic = 0;
+    RN_RELEASE(s->event); free(s);
+}
+void I_vulkan_1_dll_vkDestroyFence(CPU *c) { sync_free(PTR(A1), "vkDestroyFence", c); }
+void I_vulkan_1_dll_vkDestroySemaphore(CPU *c) { sync_free(PTR(A1), "vkDestroySemaphore", c); }
+
+static bool fence_done(RnSync *f) {
+    uint64_t t = f->target;
+    if (t == UINT64_MAX) {
+        // reset and never submitted: only possible while vkQueueSubmit is still a trap. Treated as signaled so the
+        // engine's frame loop can run on; logged once.
+        static int said;
+        if (!said++) RN_LOG("fence waited on with no submission behind it (vkQueueSubmit not rewritten yet): treated as signaled\n");
+        return true;
+    }
+    return RN_OBJ(id<MTLSharedEvent>, f->event).signaledValue >= t;
+}
+// vkGetFenceStatus(device, fence)
+void I_vulkan_1_dll_vkGetFenceStatus(CPU *c) { RET(fence_done(PTR(A1)) ? VK_SUCCESS : VK_NOT_READY); }
+// vkResetFences(device, count, fences)
+void I_vulkan_1_dll_vkResetFences(CPU *c) {
+    const uint64_t *fs = PTR(A2);
+    for (uint32_t i = 0; i < (uint32_t)A1; i++) ((RnSync *)(uintptr_t)fs[i])->target = UINT64_MAX;
+    RET(VK_SUCCESS);
+}
+// vkWaitForFences(device, count, fences, waitAll, timeout ns)
+void I_vulkan_1_dll_vkWaitForFences(CPU *c) {
+    uint32_t n = (uint32_t)A1; const uint64_t *fs = PTR(A2); bool all = (uint32_t)A3; uint64_t timeout = AN(4);
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (;;) {
+        uint32_t done = 0;
+        for (uint32_t i = 0; i < n; i++) done += fence_done((RnSync *)(uintptr_t)fs[i]);
+        if (all ? done == n : done > 0) {
+            // debugging: how long the engine blocks on the GPU (per wait, logged every 600 waits)
+            static _Atomic uint64_t w_ns, w_max, w_n, w_blocked;
+            uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+            w_ns += d; if (d > 100000) w_blocked++;
+            uint64_t m = w_max; while (d > m && !atomic_compare_exchange_weak(&w_max, &m, d)) {}
+            if (++w_n % 600 == 0) {
+                RN_LOG("vkWaitForFences: %.2f ms avg, %.1f max, %llu of 600 blocked\n", w_ns / 600 / 1e6, w_max / 1e6,
+                       (unsigned long long)w_blocked);
+                w_ns = 0; w_max = 0; w_blocked = 0;
+            }
+            RET(VK_SUCCESS); return;
+        }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - start >= timeout) { RET(VK_TIMEOUT); return; }
+        // block on the first unsignaled fence's event, in short slices so waitAll / timeouts stay exact
+        for (uint32_t i = 0; i < n; i++) {
+            RnSync *f = (RnSync *)(uintptr_t)fs[i];
+            if (!fence_done(f)) {
+                uint64_t left_ms = (timeout - (now - start)) / 1000000;
+                uint64_t t0_w = rn_now();
+                [RN_OBJ(id<MTLSharedEvent>, f->event) waitUntilSignaledValue:f->target timeoutMS:left_ms < 2 ? left_ms : 2];
+                rn_wait_add(RN_WAIT_FENCE, rn_now() - t0_w);
+                break;
+            }
+        }
+    }
+}

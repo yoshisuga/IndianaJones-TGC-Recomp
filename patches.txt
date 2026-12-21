@@ -1,0 +1,6 @@
+# Guest instructions replaced by C: "address C code" per line, using C.<register> names.
+# Example: make an instruction load a different constant
+# 140001234 C.rbx = 0x140567890ull;
+# KUSER_SHARED_DATA.KdDebuggerEnabled (0x7FFE02D4): no kernel debugger. The runtime maps no shared user data page, so
+# the game's read of it there faulted at startup (F_1424c1c7c).
+1424c1e64 R_rax &= ~0xffull;

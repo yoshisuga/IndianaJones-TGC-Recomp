@@ -1,0 +1,16 @@
+# built from your own copy of the game: never commit these
+build/
+build-*/
+export/
+gen*/
+orig.exe
+orig_*.dll
+orig.bin
+.venv/
+compile_commands.json
+# local only: the framework is a link to a checkout of it; editor and system files
+/framework
+.DS_Store
+.cache/
+.vscode/
+__pycache__/

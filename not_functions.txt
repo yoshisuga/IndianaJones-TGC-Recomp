@@ -1,0 +1,6 @@
+# Addresses the translator's scans take for function starts that are not (framework NOT_FUNCTIONS, --not-functions).
+# F_140657c30 is a leaf function (no .pdata) with a six-case switch. Junk decoded from 140657c88 (a mid-instruction
+# start, dropped) found jumps to these two; as starts they cut F_140657c30 off after its first case, and the game
+# stopped at the third ("call to untranslated code 0x140657cda").
+140657c74   # the shared "return the cached value" tail of the cases
+140657c7f   # case 0's slow path
