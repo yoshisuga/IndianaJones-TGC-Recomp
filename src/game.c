@@ -11,6 +11,8 @@ const RtGame rt_game = {
     .env_prefix = "INDIANAJONESANDTHEGREATCIRCLE",           // INDIANAJONESANDTHEGREATCIRCLE_GAME_DIR, INDIANAJONESANDTHEGREATCIRCLE_STEAM_OFFLINE, INDIANAJONESANDTHEGREATCIRCLE_CLOUD ...
     .steam_folder = "The Great Circle",       // steamapps/common/The Great Circle, for finding the game
     .steam_app_id = 2677660,         // the game's Steam app ID (0: no Steam)
+    .steam_remote_storage = RT_STEAM_STORAGE_LOCAL,   // its profile (settings, the EULA) and saves go only through Steam's
+                                                      // storage API: kept on this Mac, in the data folder's steam_cloud/
     .relaunch_prefix = "TheGreatCircle",        // the game starting an exe named TheGreatCircle* relaunches the app
     .computer_name = "MAC",
     // The exe is wrapped in SteamStub, whose loader needs Steam's Windows client: the app carries a copy that starts

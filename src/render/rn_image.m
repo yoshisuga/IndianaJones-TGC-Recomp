@@ -152,6 +152,90 @@ static MTLTextureType view_type(VkImageViewType t, uint32_t samples) {
 }
 // BC1..BC7 (MTLPixelFormatBC1_RGBA .. MTLPixelFormatBC7_RGBAUnorm_sRGB)
 static bool block_compressed(MTLPixelFormat f) { return f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB; }
+// ---------------- block views ----------------
+_Atomic int rn_block_views;
+// the image's texture of blocks (made at its first block view): fmt, the view's format, gives the texel size
+static id<MTLTexture> block_texture(RnImage *im, MTLPixelFormat fmt, id<MTLTexture> t) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!im->blocks) {
+        uint32_t bw = MAX(1u, ((uint32_t)t.width + 3) / 4), bh = MAX(1u, ((uint32_t)t.height + 3) / 4);
+        uint32_t levels = 0;   // mips whose block count halves with the image's (down to one block each way)
+        while (levels < t.mipmapLevelCount && MAX(1u, bw >> levels) == MAX(1u, (MAX(1u, (uint32_t)t.width >> levels) + 3) / 4) &&
+               MAX(1u, bh >> levels) == MAX(1u, (MAX(1u, (uint32_t)t.height >> levels) + 3) / 4)) levels++;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+        d.textureType = t.arrayLength > 1 || t.textureType == MTLTextureType2DArray ? MTLTextureType2DArray : MTLTextureType2D;
+        d.pixelFormat = fmt; d.width = bw; d.height = bh; d.mipmapLevelCount = MAX(levels, 1u);
+        d.arrayLength = t.arrayLength;
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+        id<MTLDevice> dev = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+        id<MTLTexture> b = [dev newTextureWithDescriptor:d];
+        uint32_t bytes = fmt == MTLPixelFormatRGBA32Uint || fmt == MTLPixelFormatRGBA32Sint || fmt == MTLPixelFormatRGBA32Float ? 16 : 8;
+        id<MTLBuffer> st = b ? [dev newBufferWithLength:(NSUInteger)bw * bh * bytes options:MTLResourceStorageModePrivate] : nil;
+        if (b && st) {
+            rn_resident((__bridge void *)b, true); rn_resident((__bridge void *)st, true); rn_resident_commit();
+            im->staging = RN_RETAIN(st); im->block_bytes = bytes; im->block_levels = levels;
+            pthread_mutex_init(&im->block_mu, NULL);
+            im->blocks = RN_RETAIN(b);
+            static _Atomic int said;
+            if (said++ < 8) RN_LOG("views: a block-compressed %ux%u image (format %d, %u mips) is written through %u-byte texels: a %ux%u texture of blocks, copied in after each pass that writes it\n",
+                                   (unsigned)t.width, (unsigned)t.height, im->ci.format, (unsigned)t.mipmapLevelCount, bytes, bw, bh);
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    return RN_OBJ(id<MTLTexture>, im->blocks);
+}
+// a dispatch stored to (may have) block views bound as storage images: their mips are copied in at the next flush.
+// Only the small sets: the bindless tables hold sampled images.
+void rn_block_mark(struct RnCmd *cmd, struct RnSet **sets, uint32_t nsets) {
+    for (uint32_t s = 0; s < nsets; s++) {
+        RnSet *set = sets[s];
+        if (!set || set->nslot > 256) continue;
+        for (uint32_t k = 0; k < set->nslot; k++) {
+            const RnSlot *sl = &set->slot[k];
+            RnImageView *v = sl->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? sl->obj : NULL;
+            if (!v || v->magic != RN_VIEW_MAGIC || !v->block_mips) continue;
+            uint32_t i = 0;
+            while (i < cmd->nblk && cmd->blk[i].im != v->image) i++;
+            if (i == cmd->nblk) {
+                if (cmd->nblk == 8) { static _Atomic int said; if (!said++) RN_LOG("views: more than 8 block-compressed images written between barriers\n"); continue; }
+                cmd->blk[cmd->nblk++].im = v->image; cmd->blk[i].mips = 0;
+            }
+            cmd->blk[i].mips |= v->block_mips;
+        }
+    }
+}
+// copies each written mip into its image (texture of blocks -> buffer -> image: Metal copies no texture to one of
+// another format), after the dispatches that wrote it and before what comes next. enc: a compute encoder.
+void rn_block_flush(struct RnCmd *cmd, void *enc) {
+    if (!cmd->nblk || !enc) return;
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)enc;
+    rn_enc_barrier(enc, RN_ENC_COMPUTE);
+    for (uint32_t i = 0; i < cmd->nblk; i++) {
+        RnImage *im = cmd->blk[i].im;
+        id<MTLTexture> b = RN_OBJ(id<MTLTexture>, im->blocks), t = RN_OBJ(id<MTLTexture>, im->tex);
+        id<MTLBuffer> st = RN_OBJ(id<MTLBuffer>, im->staging);
+        if (!b || !t || !st) continue;
+        pthread_mutex_lock(&im->block_mu);   // (one staging buffer an image: copies of it go one at a time on the CPU side too)
+        for (uint32_t mip = 0; mip < im->block_levels; mip++) {
+            if (!(cmd->blk[i].mips >> mip & 1)) continue;
+            uint32_t bw = MAX(1u, (uint32_t)b.width >> mip), bh = MAX(1u, (uint32_t)b.height >> mip);
+            uint32_t w = MAX(1u, (uint32_t)t.width >> mip), h = MAX(1u, (uint32_t)t.height >> mip);
+            NSUInteger row = (NSUInteger)bw * im->block_bytes;
+            for (NSUInteger slice = 0; slice < MAX(b.arrayLength, 1ul); slice++) {
+                [e copyFromTexture:b sourceSlice:slice sourceLevel:mip sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(bw, bh, 1)
+                          toBuffer:st destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * bh];
+                rn_enc_barrier(enc, RN_ENC_COMPUTE);
+                [e copyFromBuffer:st sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * bh sourceSize:MTLSizeMake(w, h, 1)
+                        toTexture:t destinationSlice:slice destinationLevel:mip destinationOrigin:MTLOriginMake(0, 0, 0)];
+                rn_enc_barrier(enc, RN_ENC_COMPUTE);
+            }
+        }
+        pthread_mutex_unlock(&im->block_mu);
+    }
+    cmd->nblk = 0;
+}
 // vkCreateImageView(device, VkImageViewCreateInfo*, alloc, *view)
 void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
     const VkImageViewCreateInfo *ci = PTR(A1);
@@ -177,25 +261,24 @@ void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
     MTLTextureType tt = view_type(ci->viewType, im->ci.samples);
     if (block_compressed(t.pixelFormat) && !block_compressed(pf)) {
         // An uncompressed view of a block-compressed image (Vulkan's block-texel view compatibility: Indy's MOTOR
-        // compresses textures on the GPU, writing one 64 or 128-bit texel per 4x4 block). Metal has no such view: it
-        // gets a texture of its own, a texel per block, which the image does not see yet
-        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
-        d.textureType = tt; d.pixelFormat = pf;
-        d.width = MAX(1u, ((MAX(1u, im->ci.extent.width >> r.baseMipLevel)) + 3) / 4);
-        d.height = MAX(1u, ((MAX(1u, im->ci.extent.height >> r.baseMipLevel)) + 3) / 4);
-        d.mipmapLevelCount = MIN(levels, (uint32_t)(floor(log2(MAX(d.width, d.height))) + 1));
-        if (tt == MTLTextureType2DArray || tt == MTLTextureTypeCubeArray) d.arrayLength = tt == MTLTextureTypeCubeArray ? layers / 6 : layers;
-        d.storageMode = MTLStorageModePrivate;
-        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        id<MTLTexture> shadow = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newTextureWithDescriptor:d];
-        static _Atomic int said;
-        if (said++ < 4 || !shadow)
-            RN_LOG("views: format %d view of a block-compressed %ux%u image (format %d, mip %u): %s\n", ci->format,
-                   im->ci.extent.width, im->ci.extent.height, im->ci.format, r.baseMipLevel,
-                   shadow ? "a texture of its own, not copied to the image yet" : "no texture");
-        if (!shadow) { free(v); RET(VK_ERROR_FORMAT_NOT_SUPPORTED); return; }
-        rn_resident((__bridge void *)shadow, true);
-        v->tex = RN_RETAIN(shadow);
+        // compresses textures on the GPU, writing one 64 or 128-bit texel per 4x4 block: the terrain's virtual texture
+        // caches). Metal has no such view: the image gets a texture of its own, a texel per block for each of its
+        // mips down to one block, which every such view looks at, and which is copied into the image after the
+        // passes that store to it (rn_block_flush)
+        id<MTLTexture> blocks = block_texture(im, pf, t);
+        uint32_t top = r.baseMipLevel + levels;
+        if (!blocks || top > im->block_levels) {
+            static _Atomic int said; if (said++ < 4) RN_LOG("views: format %d view of a block-compressed %ux%u image (format %d, mips %u..%u): no texture for it\n",
+                ci->format, im->ci.extent.width, im->ci.extent.height, im->ci.format, r.baseMipLevel, top - 1);
+            free(v); RET(VK_ERROR_FORMAT_NOT_SUPPORTED); return;
+        }
+        MTLTextureType bt = tt == MTLTextureType2D && blocks.textureType == MTLTextureType2DArray ? MTLTextureType2DArray : tt;
+        id<MTLTexture> tv = [blocks newTextureViewWithPixelFormat:pf textureType:bt levels:NSMakeRange(r.baseMipLevel, levels)
+                                                           slices:NSMakeRange(r.baseArrayLayer, layers)];
+        if (!tv) { RN_LOG("views: no view of a block texture (format %d)\n", ci->format); free(v); RET(VK_ERROR_FORMAT_NOT_SUPPORTED); return; }
+        v->tex = RN_RETAIN(tv);
+        v->block_mips = ((1u << levels) - 1) << r.baseMipLevel;
+        rn_block_views = 1;
         *(uint64_t *)PTR(A3) = RN_TOKEN(v);
         RET(VK_SUCCESS);
         return;

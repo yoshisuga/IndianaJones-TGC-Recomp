@@ -162,6 +162,7 @@ void rn_cmd_barrier(uint64_t token) {
         bool dirty = cmd->enc_kind == RN_ENC_COMPUTE ? cmd->comp_dirty : cmd->nblit_read || cmd->nblit_wrote;
         if (!dirty && !rn_all_barriers()) return;
         rn_count_site(cmd->enc_kind == RN_ENC_COMPUTE ? 3 : 4); rn_enc_barrier(cmd->enc, cmd->enc_kind);
+        if (cmd->enc_kind == RN_ENC_COMPUTE) rn_block_flush(cmd, cmd->enc);   // (rn_image.m: block views the dispatches wrote)
         cmd->comp_dirty = false; cmd->nblit_read = cmd->nblit_wrote = 0;
     }
     else if (cmd->enc_kind == RN_ENC_BLIT) rn_enc_end(cmd);

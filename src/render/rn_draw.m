@@ -630,7 +630,7 @@ static id<MTLComputePipelineState> ind_pso(void) {
         "  device uint *r = rec + tid.x * 5u;\n"
         "  uint count = r[0], inst = r[1], first = r[2], fi = r[4]; int base = int(r[3]);\n"
         "  if (count == 0u || inst == 0u) return;\n"
-        "  bool bad = count > (1u << 24) || inst > (1u << 20) || first > (3u << 30) || base > (1 << 28) || base < -(1 << 28) || fi > (1u << 24);\n"
+        "  bool bad = count > (1u << 24) || inst > (1u << 20) || first > (3u << 30) || base > (1 << 28) || base < -(1 << 28);\n"
         "  if (!bad) return;\n"
         "  atomic_fetch_add_explicit(&st.bad, 1u, memory_order_relaxed);\n"
         "  for (uint i = 0u; i < 5u; i++) st.last[i] = r[i];\n"
@@ -668,7 +668,7 @@ static id<MTLComputePipelineState> cnt_pso(void) {
         "  if (tid.x == 0u) { atomic_fetch_max_explicit(&st.cnt, cnt[0], memory_order_relaxed); if (cnt[0] > mx) atomic_fetch_add_explicit(&st.over, 1u, memory_order_relaxed); }\n"
         "  device const uint *r = rec + tid.x * 5u; device uint *d = dst + tid.x * 5u;\n"
         "  uint count = r[0], inst = r[1], first = r[2], fi = r[4]; int base = int(r[3]);\n"
-        "  bool on = tid.x < min(cnt[0], mx) && !(count > (1u << 24) || inst > (1u << 20) || first > (3u << 30) || base > (1 << 28) || base < -(1 << 28) || fi > (1u << 24));\n"
+        "  bool on = tid.x < min(cnt[0], mx) && !(count > (1u << 24) || inst > (1u << 20) || first > (3u << 30) || base > (1 << 28) || base < -(1 << 28));\n"
         "  d[0] = on ? count : 0u; d[1] = on ? inst : 0u; d[2] = on ? first : 0u; d[3] = on ? r[3] : 0u; d[4] = on ? fi : 0u;\n"
         "  if (tid.x >= min(cnt[0], mx)) return;\n"
         "  if (!on) { atomic_fetch_add_explicit(&st.bad, 1u, memory_order_relaxed); for (uint i = 0u; i < 5u; i++) st.last[i] = r[i]; st.at = tid.x; st.of = cnt[0]; st.mx = mx; return; }\n"
@@ -1167,8 +1167,11 @@ static id<MTLComputePipelineState> icb_pso(int which) {
             "  device const uint *r = rec + tid.x * 5u; \\\n"
             "  uint count = r[0], inst = r[1], first = r[2], fi = r[4]; int base = int(r[3]); \\\n"
             "  render_command c(icb.cb, range[0] + tid.x); \\\n"
-            "  bool bad = count > (1u << 24) || inst > (1u << 20) || first > (3u << 30) || base > (1 << 28) || base < -(1 << 28) || fi > (1u << 24); \\\n"
-            "  if (bad) atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed); \\\n"
+            "  /* (not the first instance: Indy's MOTOR packs flags into its high bits, a draw ID below) */ \\\n"
+            "  bool bad = count > (1u << 24) || inst > (1u << 20) || first > (3u << 30) || base > (1 << 28) || base < -(1 << 28); \\\n"
+            "  if (bad && atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed) % 4096u == 0u) { \\\n"
+            "    for (uint k = 0u; k < 5u; k++) atomic_store_explicit(&st[24u + k], r[k], memory_order_relaxed); \\\n"
+            "    atomic_store_explicit(&st[29], tid.x, memory_order_relaxed); atomic_store_explicit(&st[30], range[1], memory_order_relaxed); } \\\n"
             "  if (bad || count == 0u || inst == 0u) { c.reset(); return; } \\\n"
             "  c.draw_indexed_primitives(primitive_type(p.prim), count, idx + first, inst, base, fi); \\\n"
             "}\n"
@@ -1341,6 +1344,8 @@ static bool icb_encode(RnCmd *cmd, Draw *d, uint64_t rec, uint64_t cnt, uint32_t
         uint64_t sl = icb_slots, fr = ind_frame, frames = fr > pf ? fr - pf : 1;
         RN_LOG("indirect count draws: a frame: %u calls, %u records run of %llu slots; so far %u records refused, %u counts over their maximum, %u calls with no commands left\n",
                (uint32_t)((c[1] - p1) / frames), (uint32_t)((c[0] - p0) / frames), (unsigned long long)((sl - ps) / frames), c[2], c[3], c[4]);
+        if (c[2]) RN_LOG("indirect count draws: a refused record (one in 4096): count %u instances %u first index %u base vertex %d first instance %u, record %u of %u\n",
+                         c[24], c[25], c[26], (int32_t)c[27], c[28], c[29], c[30]);
         p0 = c[0]; p1 = c[1]; ps = sl; pf = fr;
     }
     return true;
@@ -1679,4 +1684,5 @@ void rn_vk_dispatch(RnCmd *cmd, RnVkState *vk, RnBuffer *ind, uint64_t ind_off, 
         }
     }
     dispatch_core(cmd, vk->compute, 0, 0, sets, RN_SETS, vk->push, vk->push_dwords, ind, ind_off, gx, gy, gz, 0, 0);
+    if (rn_block_views) rn_block_mark(cmd, sets, RN_SETS);
 }

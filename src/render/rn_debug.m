@@ -147,6 +147,7 @@ void rn_enc_end(RnCmd *cmd) {
     if (cmd->pre_ok) rn_cmd_pre_end(cmd);   // (the kernels that run before the pass that ends here: rn_frame.m)
     if (!cmd->enc) { cmd->enc_kind = RN_ENC_NONE; return; }
     int kind = cmd->enc_kind;
+    if (kind == RN_ENC_COMPUTE) rn_block_flush(cmd, cmd->enc);   // (rn_image.m: block views written in it)
     rn_prof_end(cmd, cmd->enc, kind);
     rn_order_end(cmd->enc, kind);
     [RN_OBJ(id<MTLCommandEncoder>, cmd->enc) endEncoding];

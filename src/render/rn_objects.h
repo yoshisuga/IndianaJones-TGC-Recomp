@@ -41,6 +41,9 @@ typedef struct RnImage {
     VkDeviceSize offset, size, align;
     bool uncounted;         // shares a heap of ours with an image already counted (the memory report)
     bool compressed;        // a render target with lossless compression: cleared when the engine takes it from UNDEFINED
+    // a block-compressed image the engine writes through uncompressed views (rn_image.m, block views): a texel per
+    // 4x4 block, all its mips, copied into the image after the passes that write it (staging: on the way)
+    void *blocks, *staging; uint32_t block_bytes, block_levels; pthread_mutex_t block_mu;
 } RnImage;
 
 typedef struct RnImageView {
@@ -49,6 +52,7 @@ typedef struct RnImageView {
     void *tex;              // id<MTLTexture>: a texture view, or the image's texture when the view is the whole image
     void *rid_of; uint64_t rid;   // tex's gpuResourceID, cached for the draw path (recomputed when tex changes)
     uint32_t magic;          // RN_VIEW_MAGIC while live (descriptor checks: a set may still name a destroyed view)
+    uint32_t block_mips;     // a view of image->blocks: the mips it covers (a bit each), written back when it is stored to
 } RnImageView;
 #define RN_VIEW_MAGIC 0x56494557u
 // Buffers, image views and samplers that descriptor sets name are never given back to malloc: a set (above all the
@@ -58,6 +62,12 @@ typedef struct RnImageView {
 enum { RN_POOL_BUFFER, RN_POOL_VIEW, RN_POOL_SAMPLER, RN_POOLS };
 void *rn_pool_get(int kind, size_t size);
 void rn_pool_put(int kind, void *obj, size_t size);
+// rn_image.m: block views written by a dispatch's storage images (sets), copied into their images at the next
+// barrier or encoder end (rn_block_flush; enc: the open compute encoder)
+extern _Atomic int rn_block_views;
+struct RnCmd; struct RnSet;
+void rn_block_mark(struct RnCmd *cmd, struct RnSet **sets, uint32_t nsets);
+void rn_block_flush(struct RnCmd *cmd, void *enc);
 bool rn_resident_has(void *allocation);   // rn_device.m: the allocation is in the residency set
 
 // a view of the whole image as it is (rn_image_native.m)
@@ -102,6 +112,8 @@ typedef struct RnCmd {
     // what the open encoder has done since its last barrier (rn_copy.m, rn_cmd_barrier): the resources its copies
     // read and wrote, and whether a compute encoder has dispatched. A barrier with nothing before it is not encoded.
     void *blit_read[16], *blit_wrote[16]; uint32_t nblit_read, nblit_wrote; bool comp_dirty;
+    // block-compressed images its dispatches wrote through block views, and which mips (rn_image.m rn_block_flush)
+    struct { RnImage *im; uint32_t mips; } blk[8]; uint32_t nblk;
     void *pre_enc;      // its compute encoder, once a draw asked for it
     void *pre_at[3];    // and that encoder's argument tables
     // the count draws' second kernels, encoded together when the pass ends: one barrier after all the first ones
