@@ -51,6 +51,13 @@ typedef struct RnImageView {
     uint32_t magic;          // RN_VIEW_MAGIC while live (descriptor checks: a set may still name a destroyed view)
 } RnImageView;
 #define RN_VIEW_MAGIC 0x56494557u
+// Buffers, image views and samplers that descriptor sets name are never given back to malloc: a set (above all the
+// engine's bindless tables) may still name one the engine destroyed, as Vulkan allows when no shader reads it, and
+// encoding that slot must find an object, not reused memory. A destroyed one is emptied (no Metal object: the slot
+// encodes as nothing) and kept for the next object of its kind. (rn_resource.m)
+enum { RN_POOL_BUFFER, RN_POOL_VIEW, RN_POOL_SAMPLER, RN_POOLS };
+void *rn_pool_get(int kind, size_t size);
+void rn_pool_put(int kind, void *obj, size_t size);
 bool rn_resident_has(void *allocation);   // rn_device.m: the allocation is in the residency set
 
 // a view of the whole image as it is (rn_image_native.m)

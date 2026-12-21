@@ -156,7 +156,7 @@ static bool block_compressed(MTLPixelFormat f) { return f >= MTLPixelFormatBC1_R
 void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
     const VkImageViewCreateInfo *ci = PTR(A1);
     RnImage *im = (RnImage *)(uintptr_t)ci->image;
-    RnImageView *v = calloc(1, sizeof *v);
+    RnImageView *v = rn_pool_get(RN_POOL_VIEW, sizeof *v);
     v->magic = RN_VIEW_MAGIC;
     v->image = im; v->ci = *ci; v->ci.pNext = NULL;
     id<MTLTexture> t = RN_OBJ(id<MTLTexture>, im->tex);
@@ -218,7 +218,7 @@ void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
 }
 // (a view's or sampler's resource id may be in argument buffers of command buffers recorded or in flight, which
 // don't keep it alive: released once those have run)
-void I_vulkan_1_dll_vkDestroyImageView(CPU *c) { RnImageView *v = PTR(A1); if (v) { v->magic = 0; rn_defer_release(v->tex); free(v); } }
+void I_vulkan_1_dll_vkDestroyImageView(CPU *c) { RnImageView *v = PTR(A1); if (v) { v->magic = 0; rn_defer_release(v->tex); v->tex = NULL; rn_pool_put(RN_POOL_VIEW, v, sizeof *v); } }
 
 // ---------------- samplers ----------------
 static MTLSamplerAddressMode address(VkSamplerAddressMode m) {
@@ -263,13 +263,13 @@ void I_vulkan_1_dll_vkCreateSampler(CPU *c) {
         }
     }
     if (@available(macOS 26.0, *)) { if (rn_lod_bias()) d.lodBias = ci->mipLodBias; }   // the engine biases its material samplers (-1: a mip sharper, for its TAA)
-    RnSampler *s = calloc(1, sizeof *s);
+    RnSampler *s = rn_pool_get(RN_POOL_SAMPLER, sizeof *s);
     s->mtl = RN_RETAIN([RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newSamplerStateWithDescriptor:d]);
     s->ci = *ci; s->ci.pNext = NULL; s->reduce = reduce;
     *(uint64_t *)PTR(A3) = RN_TOKEN(s);
     RET(VK_SUCCESS);
 }
-void I_vulkan_1_dll_vkDestroySampler(CPU *c) { RnSampler *s = PTR(A1); if (s) { rn_defer_release(s->mtl); free(s); } }
+void I_vulkan_1_dll_vkDestroySampler(CPU *c) { RnSampler *s = PTR(A1); if (s) { rn_defer_release(s->mtl); s->mtl = NULL; rn_pool_put(RN_POOL_SAMPLER, s, sizeof *s); } }
 
 // VkCompareOp -> MTLCompareFunction
 uint32_t rn_compare(VkCompareOp op) {

@@ -260,7 +260,7 @@ void I_vulkan_1_dll_vkUnmapMemory(CPU *c) { }
 // vkCreateBuffer(device, VkBufferCreateInfo*, alloc, *buffer)
 void I_vulkan_1_dll_vkCreateBuffer(CPU *c) {
     const VkBufferCreateInfo *ci = PTR(A1);
-    RnBuffer *b = calloc(1, sizeof *b);
+    RnBuffer *b = rn_pool_get(RN_POOL_BUFFER, sizeof *b);
     b->size = ci->size; b->usage = ci->usage;
     b->sparse_binding = (ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0;
     if ((ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) && !getenv("RT_RN_NO_SPARSE")) {
@@ -297,6 +297,26 @@ void I_vulkan_1_dll_vkCreateBuffer(CPU *c) {
     RET(VK_SUCCESS);
 }
 void rn_bda_forget(void *mtl);
+// rn_objects.h: the pools of destroyed objects (each a stack of pointers, kept apart from the objects, which wait
+// emptied: all zero)
+static struct { void **obj; size_t n, cap; pthread_mutex_t mu; } pools[RN_POOLS] = {
+    {.mu = PTHREAD_MUTEX_INITIALIZER}, {.mu = PTHREAD_MUTEX_INITIALIZER}, {.mu = PTHREAD_MUTEX_INITIALIZER}};
+void *rn_pool_get(int kind, size_t size) {
+    pthread_mutex_lock(&pools[kind].mu);
+    void *o = pools[kind].n ? pools[kind].obj[--pools[kind].n] : NULL;
+    pthread_mutex_unlock(&pools[kind].mu);
+    return o ? o : calloc(1, size);
+}
+void rn_pool_put(int kind, void *obj, size_t size) {
+    memset(obj, 0, size);
+    pthread_mutex_lock(&pools[kind].mu);
+    if (pools[kind].n == pools[kind].cap) {
+        pools[kind].cap = pools[kind].cap ? pools[kind].cap * 2 : 4096;
+        pools[kind].obj = realloc(pools[kind].obj, pools[kind].cap * sizeof *pools[kind].obj);
+    }
+    pools[kind].obj[pools[kind].n++] = obj;
+    pthread_mutex_unlock(&pools[kind].mu);
+}
 void I_vulkan_1_dll_vkDestroyBuffer(CPU *c) { RnBuffer *b = PTR(A1);
     if (b) { extern void rn_ind_forget(RnBuffer *); rn_ind_forget(b); }
     if (b && b->fake) { pthread_mutex_lock(&sparse_mu); fakes[(b->fake - RN_FAKE_BASE) >> 40] = NULL; pthread_mutex_unlock(&sparse_mu); }
@@ -304,7 +324,7 @@ void I_vulkan_1_dll_vkDestroyBuffer(CPU *c) { RnBuffer *b = PTR(A1);
     if (b && !b->mem && b->mtl && !b->sparse && !b->unres) rn_mem_own_buf -= RN_OBJ(id<MTLBuffer>, b->mtl).length;
     if (b && !b->mem && b->mtl && b->unres) { rn_bda_forget(b->mtl); rn_defer_release(b->mtl); b->mtl = NULL; }   // (never resident)
     if (b && b->sparse) { pthread_mutex_lock(&sparse_mu); SparseMap *m = sparse_map(b->mtl); if (m) { for (uint64_t p = 0; p < m->pages; p++) sparse_bound -= m->mem[p] != NULL; free(m->mem); *m = (SparseMap){0}; rn_nsparse--; } pthread_mutex_unlock(&sparse_mu); }
-    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); rn_defer_retire(b->mtl); b->mtl = NULL; } if (b->mem && b->mem->heap) rn_bda_forget(b->mtl); if (b->mem && b->mem->heap) { rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; free(b); } }
+    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); rn_defer_retire(b->mtl); b->mtl = NULL; } if (b->mem && b->mem->heap) rn_bda_forget(b->mtl); if (b->mem && b->mem->heap) { rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; rn_pool_put(RN_POOL_BUFFER, b, sizeof *b); } }
 // vkGetBufferMemoryRequirements(device, buffer, VkMemoryRequirements*): any memory type; 256-byte alignment covers
 // constant, storage and texel buffer offsets on Apple GPUs
 void I_vulkan_1_dll_vkGetBufferMemoryRequirements(CPU *c) {
