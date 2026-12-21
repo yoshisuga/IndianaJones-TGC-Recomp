@@ -154,10 +154,65 @@ static MTLTextureType view_type(VkImageViewType t, uint32_t samples) {
 static bool block_compressed(MTLPixelFormat f) { return f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB; }
 // ---------------- block views ----------------
 _Atomic int rn_block_views;
+// Whether a block-compressed texture and an uncompressed one of a texel per block, placed at the same offset of a
+// heap, lay their bytes out alike on this GPU (measured on an M3 Max for BC3 / RGBA32Uint and BC4 / RG32Uint: they
+// do): then the engine's writes through block views go straight into the image. Checked once, both texel sizes.
+static bool block_alias_ok(id<MTLDevice> dev) {
+    static int ok = -1;
+    if (ok >= 0) return ok;
+    if (getenv("RT_RN_BLOCK_COPY")) return (ok = 0);   // the copies instead (rn_block_flush)
+    ok = 1;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        const MTLPixelFormat bc[2] = {MTLPixelFormatBC3_RGBA, MTLPixelFormatBC4_RUnorm}, u[2] = {MTLPixelFormatRGBA32Uint, MTLPixelFormatRG32Uint};
+        for (int k = 0; k < 2 && ok; k++) {
+            NSUInteger W = 1024, bytes = k ? 8 : 16, n = (W / 4) * (W / 4) * bytes;
+            MTLTextureDescriptor *tb = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:bc[k] width:W height:W mipmapped:NO];
+            tb.storageMode = MTLStorageModePrivate; tb.usage = MTLTextureUsageShaderRead;
+            MTLTextureDescriptor *tu = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:u[k] width:W / 4 height:W / 4 mipmapped:NO];
+            tu.storageMode = MTLStorageModePrivate; tu.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate;
+            hd.size = MAX([dev heapTextureSizeAndAlignWithDescriptor:tb].size, [dev heapTextureSizeAndAlignWithDescriptor:tu].size);
+            id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+            id<MTLTexture> T = [h newTextureWithDescriptor:tb offset:0], U = [h newTextureWithDescriptor:tu offset:0];
+            id<MTLBuffer> src = [dev newBufferWithLength:n options:MTLResourceStorageModeShared], dst = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if (!T || !U || !src || !dst || U.compressionType != 0) { ok = 0; break; }   // (0: lossless; Metal's enum has lossy as 1)
+            uint32_t *p = src.contents; for (NSUInteger i = 0; i < n / 4; i++) p[i] = arc4random();
+            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:(W / 4) * bytes sourceBytesPerImage:n sourceSize:MTLSizeMake(W / 4, W / 4, 1)
+                    toTexture:U destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [e copyFromTexture:T sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, W, 1)
+                      toBuffer:dst destinationOffset:0 destinationBytesPerRow:(W / 4) * bytes destinationBytesPerImage:n];
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            ok = memcmp(src.contents, dst.contents, n) == 0;
+        }
+    }
+    RN_LOG("views: block-compressed images and their texel-per-block views %s\n",
+           ok ? "share memory on this GPU (no copies)" : "are laid out differently on this GPU: copied after each pass that writes them");
+    return ok;
+}
 // the image's texture of blocks (made at its first block view): fmt, the view's format, gives the texel size
 static id<MTLTexture> block_texture(RnImage *im, MTLPixelFormat fmt, id<MTLTexture> t) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
+    if (!im->blocks && t.mipmapLevelCount == 1 && t.arrayLength == 1 && t.textureType == MTLTextureType2D && im->mem && im->mem->heap &&
+        block_alias_ok(RN_OBJ(id<MTLDevice>, rn_gpu.mtl))) {   // the same memory, nothing to copy
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:MAX(1u, ((uint32_t)t.width + 3) / 4)
+                                                                                   height:MAX(1u, ((uint32_t)t.height + 3) / 4) mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> b = [RN_OBJ(id<MTLHeap>, im->mem->heap) newTextureWithDescriptor:d offset:im->offset];
+        if (b && b.compressionType == 0) {
+            rn_resident((__bridge void *)b, true); rn_resident_commit();
+            im->block_bytes = fmt == MTLPixelFormatRGBA32Uint || fmt == MTLPixelFormatRGBA32Sint || fmt == MTLPixelFormatRGBA32Float ? 16 : 8;
+            im->block_levels = 1; im->block_alias = true;
+            pthread_mutex_init(&im->block_mu, NULL);
+            im->blocks = RN_RETAIN(b);
+            static _Atomic int said;
+            if (said++ < 8) RN_LOG("views: a block-compressed %ux%u image (format %d) is written through %u-byte texels: a texture of blocks on its own memory\n",
+                                   (unsigned)t.width, (unsigned)t.height, im->ci.format, im->block_bytes);
+        }
+    }
     if (!im->blocks) {
         uint32_t bw = MAX(1u, ((uint32_t)t.width + 3) / 4), bh = MAX(1u, ((uint32_t)t.height + 3) / 4);
         uint32_t levels = 0;   // mips whose block count halves with the image's (down to one block each way)
@@ -195,7 +250,7 @@ void rn_block_mark(struct RnCmd *cmd, struct RnSet **sets, uint32_t nsets) {
         for (uint32_t k = 0; k < set->nslot; k++) {
             const RnSlot *sl = &set->slot[k];
             RnImageView *v = sl->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? sl->obj : NULL;
-            if (!v || v->magic != RN_VIEW_MAGIC || !v->block_mips) continue;
+            if (!v || v->magic != RN_VIEW_MAGIC || !v->block_mips || v->image->block_alias) continue;
             uint32_t i = 0;
             while (i < cmd->nblk && cmd->blk[i].im != v->image) i++;
             if (i == cmd->nblk) {
@@ -234,6 +289,10 @@ void rn_block_flush(struct RnCmd *cmd, void *enc) {
         }
         pthread_mutex_unlock(&im->block_mu);
     }
+    static _Atomic uint64_t flushes, images;
+    images += cmd->nblk;
+    if (++flushes % 600 == 0) RN_LOG("views: %llu flushes of block textures so far (%llu image copies, %llu MB each way at most)\n",
+                                    (unsigned long long)flushes, (unsigned long long)images, (unsigned long long)images * 64);
     cmd->nblk = 0;
 }
 // vkCreateImageView(device, VkImageViewCreateInfo*, alloc, *view)

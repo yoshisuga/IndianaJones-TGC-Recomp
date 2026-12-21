@@ -44,6 +44,7 @@ typedef struct RnImage {
     // a block-compressed image the engine writes through uncompressed views (rn_image.m, block views): a texel per
     // 4x4 block, all its mips, copied into the image after the passes that write it (staging: on the way)
     void *blocks, *staging; uint32_t block_bytes, block_levels; pthread_mutex_t block_mu;
+    bool block_alias;       // blocks shares the image's memory (same layout on this GPU): nothing to copy
 } RnImage;
 
 typedef struct RnImageView {
