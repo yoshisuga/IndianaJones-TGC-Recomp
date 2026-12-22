@@ -10,3 +10,7 @@
 140ccb940 R_r13 = (uint64_t)(int64_t)(int32_t)rd32(R_rcx + 0x40ull); { extern void ind_lod_counts(uint64_t, uint32_t, uint64_t *); uint64_t n_[4] = {R_rsi, R_r15, R_r12, R_r13}; ind_lod_counts(R_rcx, rds32(R_rsp + 0x80ull), n_); R_rsi = n_[0]; R_r15 = n_[1]; R_r12 = n_[2]; R_r13 = n_[3]; }
 # (debugging) a model's instance count as the engine sets it (F_140c73710, param + 0x9c): logs the large ones
 140c73b1a R_rax = rd32(R_rdi + 0x9cull); { extern void ind_inst_count(uint32_t, uint64_t, uint64_t); ind_inst_count((uint32_t)R_rax, R_rdi, R_rsp); }
+# The game loses focus: F_14072b160 shows the pointer (ShowCursor(1) at 14072b4e3), then F_14072ad70 sets the arrow and
+# shows it again; back in front, it hides it once. Each Cmd-Tab left the count one higher, so it never went below zero
+# again: the pointer counted as visible and the Mac's own was moved to the center every frame. Only the arrow is set here.
+14072ad93 R_rsp += 8; { C.rsp = R_rsp; return; }
