@@ -324,6 +324,36 @@ void ind_lod_counts(uint64_t p, uint32_t views, uint64_t *n) {
                (long long)n[0], (long long)n[1], (long long)n[2], (long long)n[3], views, w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7],w[8],w[9],w[10],w[11],w[12],w[13],w[14],w[15],w[16],w[17],w[18],w[19]); }
     n[0] = n[1] = n[2] = n[3] = 0;
 }
+// ---------------- a model instance's list, by its object's place in the scene (patches.txt 140894699) ----------------
+// view: the frame's view, the scene first; inst: the instance + 0xe0; table: the scene's lists {pointer, count}, as the
+// game read it for the whole loop. Returns the count of the instance's list, 0 for an entry that can't be one.
+uint32_t ind_instance_list(uint64_t view, uint64_t inst, uint64_t table) {
+    static _Atomic uint64_t calls, outside, broken;
+    int32_t at = (int32_t)rd32(inst + 0x108); uint64_t scene = rd64(view); int32_t num = (int32_t)rd32(scene + 0x248);
+    uint64_t c = ++calls;
+    static uint64_t seen;
+    if (__atomic_exchange_n(&seen, table, __ATOMIC_RELAXED) != table) {   // a new table: entries that hold a count and no usable pointer are leftovers
+        uint32_t used = 0, junk = 0;
+        for (int32_t i = 0; i < num; i++) { uint64_t l = rd64(table + 16ull * i); uint32_t k = rd32(table + 16ull * i + 8); used += l || k; junk += k && (l < 0x10000 || l >> 47); }
+        RN_LOG("instance lists: table %llx of %d: %u entries not zero, %u of them junk\n", (unsigned long long)table, num, used, junk);
+    }
+    if (c == 1 || c % 1000000 == 0) RN_LOG("instance lists: %llu read, %llu outside the table (%d), %llu without a pointer\n",
+                                           (unsigned long long)c, (unsigned long long)outside, num, (unsigned long long)broken);
+    if (at < 0 || at >= num) {
+        uint64_t b = ++outside;
+        if (b <= 40 || b % 1000 == 0) RN_LOG("instance lists: t=%.2f place %d outside the table (%d), model %llx, instance %llx of %d (%llu so far)\n", rn_now() / 1e9,
+                                             at, num, (unsigned long long)rd64(inst + 0xa8), (unsigned long long)(inst - 0xe0), (int)rd32(view + 0x148), (unsigned long long)b);
+        return 0;
+    }
+    uint32_t n = rd32(table + 16ull * (uint32_t)at + 8); uint64_t list = n ? rd64(table + 16ull * (uint32_t)at) : 0;
+    if (n && (list < 0x10000 || list >> 47)) {
+        uint64_t b = ++broken;
+        if (b <= 40) RN_LOG("instance lists: t=%.2f place %d of %d: count %u at %llx; table %llx, now %llx\n", rn_now() / 1e9, at, num, n, (unsigned long long)list,
+                            (unsigned long long)table, (unsigned long long)rd64(scene + 0x240));
+        return 0;
+    }
+    return n;
+}
 // (debugging, patches.txt 140c73b1a) a render model's instance count: the largest so far, and any over 20000
 void ind_inst_count(uint32_t n, uint64_t param, uint64_t rsp) {
     static _Atomic uint32_t most; static _Atomic int said; uint32_t was = most;

@@ -14,3 +14,9 @@
 # shows it again; back in front, it hides it once. Each Cmd-Tab left the count one higher, so it never went below zero
 # again: the pointer counted as visible and the Mac's own was moved to the center every frame. Only the arrow is set here.
 14072ad93 R_rsp += 8; { C.rsp = R_rsp; return; }
+# F_1408944b0 (every view, each frame) follows each model instance's entry in the scene's table of lists {pointer, count},
+# by its object's place (instance + 0x1e8). The game never clears that 1.5 MB table: Windows hands a block that big over
+# zeroed. Ours came back used after a map was loaded again, and a leftover entry crashed it at 1408946a7. The runtime
+# zeroes big blocks now (win64/runtime/kernel32.c); this check stays behind it: an entry that can't be a list is logged
+# and counts as empty, the branch the game takes for an object with none (src/render/rn_vk_indy.m).
+140894699 { extern uint32_t ind_instance_list(uint64_t, uint64_t, uint64_t); uint32_t n_ = ind_instance_list(R_rsi, R_rdi, R_r10); cf = 0; of = 0; zf = n_ == 0; sf = 0; }
