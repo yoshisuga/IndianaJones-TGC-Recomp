@@ -80,6 +80,7 @@
 #define RN_NATIVE_vkUpdateDescriptorSets 1
 // rn_copy.m: the engine's copies, from callers patches.txt does not rewrite
 #define RN_NATIVE_vkCmdCopyBuffer 1
+#define RN_NATIVE_vkCmdFillBuffer 1
 #define RN_NATIVE_vkCmdCopyImage 1
 // rn_query.m: query pools (GPU timestamps)
 #define RN_NATIVE_vkCreateQueryPool 1

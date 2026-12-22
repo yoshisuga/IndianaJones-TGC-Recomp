@@ -306,3 +306,31 @@ void I_vulkan_1_dll_vkCmdSetDepthBias(CPU *c) {
     vk->depth_bias_constant = constant; vk->depth_bias_slope = slope;
     vk->depth_bias = constant != 0 || slope != 0;
 }
+
+// ---------------- the vegetation LOD lists' counts (patches.txt 140ccb940) ----------------
+// n: the four lists' counts as read back from the GPU at p (five words a list, the count second); views: 4096 entries
+// of room each. A count over the room is garbage: the lists are taken as empty for the frame, as when nothing was gathered.
+void ind_lod_counts(uint64_t p, uint32_t views, uint64_t *n) {
+    static _Atomic uint64_t calls, bad; static uint32_t most;
+    uint64_t room = (uint64_t)views << 12; bool over = false;
+    for (int i = 0; i < 4; i++) { if (n[i] > room) over = true; else if (n[i] > most) most = (uint32_t)n[i]; }
+    uint64_t c = ++calls;
+    if (c == 1 || c % 3600 == 0) RN_LOG("vegetation lists: %llu read back, %llu with counts over their room (%llu); the most entries in one %u\n",
+                                        (unsigned long long)c, (unsigned long long)bad, (unsigned long long)room, most);
+    if (!over) return;
+    uint64_t b = ++bad;
+    if (b <= 20) { const uint32_t *w = (const uint32_t *)p;
+        RN_LOG("vegetation lists: t=%.2f counts %lld %lld %lld %lld over their room (%u views): %x %x %x %x %x | %x %x %x %x %x | %x %x %x %x %x | %x %x %x %x %x\n", rn_now() / 1e9,
+               (long long)n[0], (long long)n[1], (long long)n[2], (long long)n[3], views, w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7],w[8],w[9],w[10],w[11],w[12],w[13],w[14],w[15],w[16],w[17],w[18],w[19]); }
+    n[0] = n[1] = n[2] = n[3] = 0;
+}
+// (debugging, patches.txt 140c73b1a) a render model's instance count: the largest so far, and any over 20000
+void ind_inst_count(uint32_t n, uint64_t param, uint64_t rsp) {
+    static _Atomic uint32_t most; static _Atomic int said; uint32_t was = most;
+    if (n > was && n <= 20000 && n > 1000) { most = n; RN_LOG("instances: a model with %u (the most so far), set from %llx\n", n, (unsigned long long)*(uint64_t *)(rsp + 0x48)); }
+    if (n <= 20000 || said++ >= 40) return;
+    { extern void rn_list_hunt(uint32_t, uint32_t); rn_list_hunt(n, *(const uint32_t *)param); }
+    const uint32_t *w = (const uint32_t *)param; char s[400]; int k = 0;
+    for (int i = 0; i < 0x30; i++) k += snprintf(s + k, sizeof s - k, "%x ", w[i]);
+    RN_LOG("instances: t=%.2f a model with %u, set from %llx: %s\n", rn_now() / 1e9, n, (unsigned long long)*(uint64_t *)(rsp + 0x48), s);
+}

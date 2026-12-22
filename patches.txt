@@ -4,3 +4,9 @@
 # KUSER_SHARED_DATA.KdDebuggerEnabled (0x7FFE02D4): no kernel debugger. The runtime maps no shared user data page, so
 # the game's read of it there faulted at startup (F_1424c1c7c).
 1424c1e64 R_rax &= ~0xffull;
+# The vegetation LOD lists the GPU gathers (gatherLODReadbackBuffer), read back two frames later: F_140ccb820 takes four
+# counts from the GPU and copies that many 8-byte entries of each list, unchecked. A count over a list's room (4096 a
+# view) read past the buffer and crashed. The last count's load, then each count held to its room (src/render/rn_vk_indy.m).
+140ccb940 R_r13 = (uint64_t)(int64_t)(int32_t)rd32(R_rcx + 0x40ull); { extern void ind_lod_counts(uint64_t, uint32_t, uint64_t *); uint64_t n_[4] = {R_rsi, R_r15, R_r12, R_r13}; ind_lod_counts(R_rcx, rds32(R_rsp + 0x80ull), n_); R_rsi = n_[0]; R_r15 = n_[1]; R_r12 = n_[2]; R_r13 = n_[3]; }
+# (debugging) a model's instance count as the engine sets it (F_140c73710, param + 0x9c): logs the large ones
+140c73b1a R_rax = rd32(R_rdi + 0x9cull); { extern void ind_inst_count(uint32_t, uint64_t, uint64_t); ind_inst_count((uint32_t)R_rax, R_rdi, R_rsp); }

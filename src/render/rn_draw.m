@@ -1327,6 +1327,25 @@ static void rec_writer_note(const char *pipe, RnSet **sets, uint32_t nset) {
     pthread_mutex_unlock(&mu);
 }
 void rn_rec_writer_note(const char *pipe, RnSet **sets, uint32_t nset) { rec_writer_note(pipe, sets, nset); }
+// (debugging) RT_RN_BINDS_OF=hash,hash: the buffers a dispatch with such a pipeline binds, a line for each new combination
+static void binds_of(const char *pipe, RnSet **sets, uint32_t nset) {
+    static const char *list; static int init; if (!init) { list = getenv("RT_RN_BINDS_OF"); init = 1; }
+    if (!list || !pipe || strlen(pipe) < 17) return;
+    char h[17]; memcpy(h, pipe + 1, 16); h[16] = 0; if (!strstr(list, h)) return;
+    static uint64_t seen[512]; static int nseen, said; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    char line[3000]; int at = 0; uint64_t key = (uint64_t)(uintptr_t)pipe;
+    for (uint32_t s = 0; s < nset; s++) { RnSet *set = sets[s]; if (!set || set->nslot > 256) continue;
+        for (uint32_t k = 0; k < set->nslot && at < (int)sizeof line - 160; k++) { const RnSlot *sl = &set->slot[k];
+            if (sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) continue;
+            RnBuffer *b = sl->obj; if (!b) continue;
+            key = key * 1099511628211ull ^ (uintptr_t)b ^ sl->offset;
+            at += snprintf(line + at, sizeof line - at, " [%u.%u %p 0x%llx bytes, at 0x%llx + 0x%llx, memory %p + 0x%llx]", s, k, (void *)b, (unsigned long long)b->size, (unsigned long long)sl->offset,
+                           (unsigned long long)sl->range, (void *)b->mem, (unsigned long long)b->heap_off); } }
+    pthread_mutex_lock(&mu);
+    bool known = false; for (int i = 0; i < nseen; i++) known |= seen[i] == key;
+    if (!known && nseen < 512) { seen[nseen++] = key; if (said++ < 60) RN_LOG("binds of %s:%s\n", pipe, line); }
+    pthread_mutex_unlock(&mu);
+}
 // (debugging) RT_RN_REC_SCAN=1: before each dispatch that binds a big record buffer, count the records in all of it
 // with an absurd index count; the pass between two scans whose count went up wrote them
 #define SCANS 65536
@@ -1367,6 +1386,274 @@ static void rec_scan(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pi
             [e dispatchThreadgroups:MTLSizeMake((n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
         } }
+}
+// (debugging) RT_RN_IN_SNAP=1: about once a second, just before the culling pass (5f0d1155426fb25f), its storage
+// buffers (not the records it writes) are copied out and scanned on the CPU: words that look like the garbage in the bad
+// records (0xAAAA...., 0xB6DB....), and 4 KB blocks changed since the last snapshot. The buffer the garbage shows up in
+// first is the culling pass's bad input.
+enum { INS_SLOTS = 32 };
+static struct { id<MTLBuffer> back; uint64_t size; uint64_t *hash; uint32_t nhash; uint64_t junk; RnBuffer *src; } ins[INS_SLOTS];
+static _Atomic int ins_busy;
+static bool ins_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_IN_SNAP") != NULL; return v; }
+static void in_snap(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pipe, RnSet **sets, uint32_t nset) {
+    static uint64_t last; static uint32_t n_snap;
+    if (!pipe || !strstr(pipe, "5f0d1155426fb25f") || !cmd->mtl) return;
+    uint64_t now = rn_now();
+    if (now - last < 1000000000ull || atomic_exchange(&ins_busy, 1)) return;
+    last = now; uint32_t snap_no = ++n_snap;
+    id<MTLDevice> d = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+    RnSet *set = nset ? sets[0] : NULL;
+    if (!set) { ins_busy = 0; return; }
+    uint32_t nr = nrec_bufs; bool any = false;
+    uint64_t sizes[INS_SLOTS] = {0};
+    for (uint32_t k = 0; k < set->nslot && k < INS_SLOTS; k++) {
+        const RnSlot *sl = &set->slot[k]; RnBuffer *b = sl->obj;
+        if ((sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) || !b || !b->mtl) continue;
+        bool rec = false; for (uint32_t i = 0; i < nr; i++) rec |= b == rec_bufs[i];
+        if (rec) continue;
+        uint64_t off = b->offset + sl->offset, size = sl->range == VK_WHOLE_SIZE || sl->range > b->size - sl->offset ? b->size - sl->offset : sl->range;
+        size = MIN(size, (uint64_t)96 << 20) & ~3ull;
+        if (!size) continue;
+        if (ins[k].size < size) {
+            if (ins[k].back) rn_resident((__bridge void *)ins[k].back, false);
+            ins[k].back = [d newBufferWithLength:size options:MTLResourceStorageModeShared];
+            rn_resident((__bridge void *)ins[k].back, true); ins[k].size = size;
+            free(ins[k].hash); ins[k].nhash = 0; ins[k].hash = calloc((size + 4095) / 4096, 8);
+        }
+        if (ins[k].src != b) { ins[k].src = b; ins[k].nhash = 0; }
+        if (!any) { rn_resident_commit(); rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE); any = true; }
+        [e copyFromBuffer:RN_OBJ(id<MTLBuffer>, b->mtl) sourceOffset:off toBuffer:ins[k].back destinationOffset:0 size:size];
+        sizes[k] = size;
+    }
+    if (!any) { ins_busy = 0; return; }
+    rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+    uint64_t *sz = malloc(sizeof sizes); memcpy(sz, sizes, sizeof sizes);
+    rn_cb_done(cmd->mtl, ^(double start, double end, NSError *error) {
+        char line[2048]; int at = 0; bool news = false;
+        for (uint32_t k = 0; k < INS_SLOTS; k++) {
+            if (!sz[k]) continue;
+            const uint32_t *w = ins[k].back.contents; uint64_t nw = sz[k] / 4, junk = 0, first_junk = UINT64_MAX;
+            for (uint64_t i = 0; i < nw; i++) { uint32_t h = w[i] >> 16; if (h == 0xAAAA || h == 0xB6DB || h == 0xAAAB) { if (!junk++) first_junk = i; } }
+            uint32_t nb = (uint32_t)((sz[k] + 4095) / 4096), changed = 0;
+            for (uint32_t bi = 0; bi < nb; bi++) {
+                const uint8_t *p = (const uint8_t *)w + 4096ull * bi; uint64_t len = MIN(4096ull, sz[k] - 4096ull * bi), h = 1469598103934665603ull;
+                for (uint64_t i = 0; i < len; i += 8) h = (h ^ *(const uint64_t *)(p + i)) * 1099511628211ull;
+                if (ins[k].nhash && ins[k].hash[bi] != h) changed++;
+                ins[k].hash[bi] = h;
+            }
+            bool fresh = ins[k].nhash == 0; ins[k].nhash = nb;
+            if (junk != ins[k].junk) news = true;
+            if (at < 1900) at += snprintf(line + at, sizeof line - at, " [%u: %lluKB junk %llu%s chg %u/%u]", k, (unsigned long long)(sz[k] >> 10), (unsigned long long)junk, fresh ? " new" : "", changed, nb);
+            if (junk > ins[k].junk && first_junk != UINT64_MAX) {
+                const uint32_t *q = w + (first_junk & ~7ull);
+                RN_LOG("input snapshot %u: binding %u (%p) has %llu garbage-looking words (was %llu); first at 0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", snap_no, k, (void *)ins[k].src,
+                       (unsigned long long)junk, (unsigned long long)ins[k].junk, (unsigned long long)(first_junk * 4), q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+            }
+            ins[k].junk = junk;
+        }
+        if (news || snap_no % 20 == 1) RN_LOG("input snapshot %u t=%.1f:%s\n", snap_no, rn_now() / 1e9, line);
+        free(sz); ins_busy = 0;
+    });
+}
+// (debugging) RT_RN_GEO_SCAN=1: once a second, for one frame, before every dispatch that binds sparse geometry buffer 1
+// or 2 (the 32 MB pools), a kernel counts words like 0xAAAA.... in all of it. Where the count goes up between two
+// dispatches, the first of them (or what ran between them) wrote the garbage the culling pass then reads.
+enum { GEO_SCANS = 4096 };
+static struct { const char *pipe; uint64_t frame, round; int buf; } geo[GEO_SCANS];
+static id<MTLBuffer> geo_out; static id<MTLComputePipelineState> geo_pso; static _Atomic uint64_t geo_next, geo_done;
+static uint64_t geo_round, geo_frame = UINT64_MAX;
+static bool geo_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_GEO_SCAN") != NULL; return v; }
+static void geo_scan(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pipe, RnSet **sets, uint32_t nset) {
+    static dispatch_once_t once; static uint64_t last_t;
+    dispatch_once(&once, ^{
+        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void rn_geo_scan(device const uint *w [[buffer(0)]], device atomic_uint *out [[buffer(1)]], constant uint &n [[buffer(2)]], uint tid [[thread_position_in_grid]]) {\n"
+            "  if (tid >= n) return; uint h = w[tid] >> 16; if (h == 0xAAAAu) atomic_fetch_add_explicit(out, 1u, memory_order_relaxed); }\n";
+        NSError *err = nil; id<MTLDevice> d = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+        id<MTLLibrary> lib = [d newLibraryWithSource:src options:nil error:&err];
+        id<MTLFunction> f = [lib newFunctionWithName:@"rn_geo_scan"];
+        geo_pso = f ? [d newComputePipelineStateWithFunction:f error:&err] : nil;
+        geo_out = [d newBufferWithLength:4 * GEO_SCANS options:MTLResourceStorageModeShared];
+        rn_resident((__bridge void *)geo_out, true); rn_resident_commit();
+        RN_LOG("geometry scan: %s\n", geo_pso ? "on" : err.localizedDescription.UTF8String);
+    });
+    if (!geo_pso) return;
+    uint64_t now = rn_now();
+    if (geo_frame != ind_frame) {   // a new frame: a round starts if a second has gone by and the last round is read
+        if (now - last_t > 1000000000ull && geo_done == geo_next) { last_t = now; geo_round++; geo_frame = ind_frame; }
+        else return;
+    }
+    for (uint32_t si = 0; si < nset; si++) { RnSet *set = sets[si]; if (!set || set->nslot > 256) continue;
+        for (uint32_t k = 0; k < set->nslot; k++) { const RnSlot *sl = &set->slot[k]; RnBuffer *b = sl->obj;
+            if ((sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) || !b || !b->mtl) continue;
+            extern int rn_sparse_index(void *); int bi = rn_sparse_index(b->mtl);
+            if (bi != 1 && bi != 2) continue;
+            uint64_t slot = geo_next % GEO_SCANS;
+            if (geo_next - geo_done >= GEO_SCANS) return;
+            geo[slot].pipe = pipe; geo[slot].frame = ind_frame; geo[slot].round = geo_round; geo[slot].buf = bi;
+            ((uint32_t *)geo_out.contents)[slot] = 0;
+            uint32_t n = (uint32_t)(RN_OBJ(id<MTLBuffer>, b->mtl).length / 4); uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
+            rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+            [e setComputePipelineState:geo_pso];
+            rn_bind_address((__bridge void *)e, cmd->at, RN_COMP, RN_OBJ(id<MTLBuffer>, b->mtl).gpuAddress, 0);
+            rn_bind_address((__bridge void *)e, cmd->at, RN_COMP, geo_out.gpuAddress + 4 * slot, 1);
+            rn_bind_address((__bridge void *)e, cmd->at, RN_COMP, na, 2);
+            [e dispatchThreadgroups:MTLSizeMake((n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+            geo_next++;
+        } }
+}
+// at the periodic log: rounds 4+ frames old, in order; per buffer, the dispatches between which the count went up
+static void geo_report(void) {
+    static uint32_t last[3]; static const char *lastpipe[3]; static int said; static uint64_t last_round;
+    while (geo_done < geo_next) {
+        uint64_t slot = geo_done % GEO_SCANS;
+        if (geo[slot].frame + 4 > ind_frame) break;
+        uint32_t v = ((const uint32_t *)geo_out.contents)[slot]; int bi = geo[slot].buf;
+        if (geo[slot].round != last_round) { last_round = geo[slot].round; lastpipe[1] = lastpipe[2] = "(start of round)"; }
+        if (v > last[bi] && said < 60) { said++;
+            RN_LOG("geometry scan: buffer %d went from %u to %u 0xAAAA words (round %llu): between %s and %s\n", bi, last[bi], v, (unsigned long long)geo[slot].round,
+                   lastpipe[bi] ? lastpipe[bi] : "-", geo[slot].pipe ? geo[slot].pipe : "-"); }
+        last[bi] = v; lastpipe[bi] = geo[slot].pipe; geo_done++;
+    }
+}
+// (debugging) RT_RN_WORD_WATCH=<byte offset in hex>: one word of sparse geometry buffer 0 (the mesh table entry whose
+// index count goes bad), copied out before every dispatch that binds the buffer, in one frame a second. Logged where it
+// changes, with the dispatches either side.
+enum { WW_SLOTS = 8192 };
+static struct { const char *pipe; uint64_t frame; } ww[WW_SLOTS];
+static id<MTLBuffer> ww_out; static _Atomic uint64_t ww_next, ww_done; static uint64_t ww_frame = UINT64_MAX, ww_off;
+static bool ww_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RT_RN_WORD_WATCH"); v = e != NULL; if (e) ww_off = strtoull(e, NULL, 16) & ~3ull; } return v; }
+static void word_watch(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pipe, RnSet **sets, uint32_t nset) {
+    static uint64_t last_t;
+    if (!ww_out) { ww_out = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:4 * WW_SLOTS options:MTLResourceStorageModeShared];
+                   rn_resident((__bridge void *)ww_out, true); rn_resident_commit(); RN_LOG("word watch: buffer 0 at 0x%llx\n", (unsigned long long)ww_off); }
+    uint64_t now = rn_now();
+    if (ww_frame != ind_frame) {
+        if (now - last_t > 1000000000ull && ww_done == ww_next) { last_t = now; ww_frame = ind_frame; } else return;
+    }
+    for (uint32_t si = 0; si < nset; si++) { RnSet *set = sets[si]; if (!set || set->nslot > 256) continue;
+        for (uint32_t k = 0; k < set->nslot; k++) { const RnSlot *sl = &set->slot[k]; RnBuffer *b = sl->obj;
+            if ((sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && sl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) || !b || !b->mtl) continue;
+            extern int rn_sparse_index(void *); if (rn_sparse_index(b->mtl) != 0) continue;
+            if (ww_next - ww_done >= WW_SLOTS) return;
+            uint64_t slot = ww_next % WW_SLOTS; ww[slot].pipe = pipe; ww[slot].frame = ind_frame;
+            rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+            [e copyFromBuffer:RN_OBJ(id<MTLBuffer>, b->mtl) sourceOffset:ww_off toBuffer:ww_out destinationOffset:4 * slot size:4];
+            rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+            ww_next++; return;
+        } }
+}
+static void word_watch_report(void) {
+    static uint32_t last; static const char *lastpipe = "-"; static int said; static bool started;
+    while (ww_done < ww_next) {
+        uint64_t slot = ww_done % WW_SLOTS;
+        if (ww[slot].frame + 4 > ind_frame) break;
+        uint32_t v = ((const uint32_t *)ww_out.contents)[slot];
+        if ((!started || v != last) && said < 80) { said++;
+            RN_LOG("word watch: t=%.1f frame %llu: 0x%08x -> 0x%08x between %s and %s\n", rn_now() / 1e9, (unsigned long long)ww[slot].frame, last, v, lastpipe, ww[slot].pipe ? ww[slot].pipe : "-"); }
+        started = true; last = v; lastpipe = ww[slot].pipe ? ww[slot].pipe : "-"; ww_done++;
+    }
+}
+// (debugging) RT_RN_TABLE_WATCH=1: once a second, before the culling pass, the first 256 KB of sparse buffer 0 (the mesh
+// table its index counts come from, 80-byte entries) copied out; entries whose index count turned absurd are logged with
+// their bytes before and after and the copies that wrote them since the last look
+static id<MTLBuffer> tw_back[2]; static double tw_t[2]; static _Atomic int tw_busy; static int tw_cur;
+static bool tw_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_TABLE_WATCH") != NULL; return v; }
+static void table_watch(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pipe, RnSet **sets, uint32_t nset) {
+    static uint64_t last;
+    if (!pipe || !strstr(pipe, "5f0d1155426fb25f") || !cmd->mtl) return;
+    uint64_t now = rn_now();
+    if (now - last < 1000000000ull || atomic_exchange(&tw_busy, 1)) return;
+    RnBuffer *b0 = NULL;
+    for (uint32_t si = 0; si < nset && !b0; si++) { RnSet *set = sets[si]; if (!set || set->nslot > 256) continue;
+        for (uint32_t k = 0; k < set->nslot; k++) { RnBuffer *b = set->slot[k].obj; extern int rn_sparse_index(void *);
+            if (set->slot[k].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b && b->mtl && rn_sparse_index(b->mtl) == 0) { b0 = b; break; } } }
+    if (!b0) { tw_busy = 0; return; }
+    last = now;
+    if (!tw_back[0]) for (int i = 0; i < 2; i++) { tw_back[i] = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:256u << 10 options:MTLResourceStorageModeShared];
+                                                   rn_resident((__bridge void *)tw_back[i], true); }
+    rn_resident_commit();
+    int cur = tw_cur; tw_cur ^= 1;
+    rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+    [e copyFromBuffer:RN_OBJ(id<MTLBuffer>, b0->mtl) sourceOffset:0 toBuffer:tw_back[cur] destinationOffset:0 size:256u << 10];
+    rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+    double t = now / 1e9;
+    rn_cb_done(cmd->mtl, ^(double start, double end, NSError *error) {
+        static int said; static bool have_prev;
+        const uint8_t *now_b = tw_back[cur].contents, *prev_b = tw_back[cur ^ 1].contents;
+        uint32_t bad = 0, newbad = 0;
+        for (uint32_t i = 0; i < (256u << 10) / 80; i++) {
+            uint32_t m7 = *(const uint32_t *)(now_b + 80ull * i + 28), p7 = *(const uint32_t *)(prev_b + 80ull * i + 28);
+            if (m7 <= (1u << 24)) continue;
+            bad++;
+            if (have_prev && p7 <= (1u << 24) && said < 30) { said++; newbad++;
+                const uint32_t *a = (const uint32_t *)(prev_b + 80ull * i), *z = (const uint32_t *)(now_b + 80ull * i);
+                RN_LOG("table watch: t=%.1f entry %u went bad: index count 0x%08x -> 0x%08x\n", t, i, p7, m7);
+                RN_LOG("table watch:   before %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                       a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15],a[16],a[17],a[18],a[19]);
+                RN_LOG("table watch:   after  %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                       z[0],z[1],z[2],z[3],z[4],z[5],z[6],z[7],z[8],z[9],z[10],z[11],z[12],z[13],z[14],z[15],z[16],z[17],z[18],z[19]);
+                extern void rn_table_copies(uint64_t, uint64_t, double); rn_table_copies(80ull * i, 80, tw_t[cur ^ 1] - 0.5);
+            }
+        }
+        static uint32_t last_bad; if (bad != last_bad) { RN_LOG("table watch: t=%.1f %u entries with an absurd index count (%u new)\n", t, bad, newbad); last_bad = bad; }
+        tw_t[cur] = t; have_prev = true; tw_busy = 0;
+    });
+}
+// (debugging) RT_RN_OR_HUNT=1: before every compute dispatch, a kernel counts words of the mesh table (the first 256 KB of
+// sparse buffer 0) whose top half is 0xAAAA, the mark of the view-mask OR that ruins its entries. The dispatch before the
+// count first goes up is the writer (or what ran between it and the next dispatch: a render pass, a copy).
+enum { OH_SLOTS = 1u << 20 };
+static struct { const char *pipe; uint64_t frame; double t; } oh[OH_SLOTS];
+static id<MTLComputePipelineState> oh_pso;
+static id<MTLBuffer> oh_out; static uint64_t oh_next, oh_done; static pthread_mutex_t oh_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool oh_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_OR_HUNT") != NULL; return v; }
+static void or_hunt(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pipe, RnSet **sets, uint32_t nset) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void rn_hash_scan(device const uint *w [[buffer(0)]], device atomic_uint *out [[buffer(1)]], constant uint &n [[buffer(2)]], uint tid [[thread_position_in_grid]]) {\n"
+            "  if (tid >= n) return; uint v = w[tid]; if (v) atomic_fetch_xor_explicit(out, v * (tid * 2u + 1u) * 2654435761u, memory_order_relaxed); }\n";
+        NSError *err = nil; id<MTLDevice> d = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+        id<MTLLibrary> lib = [d newLibraryWithSource:src options:nil error:&err];
+        id<MTLFunction> f = [lib newFunctionWithName:@"rn_hash_scan"];
+        oh_pso = f ? [d newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (!oh_pso) RN_LOG("or hunt: %s\n", err.localizedDescription.UTF8String);
+    });
+    if (!oh_pso) return;
+    extern void *rn_sparse_mtl(int); void *b0 = rn_sparse_mtl(0);
+    if (!b0) return;
+    if (!oh_out) { oh_out = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:4 * OH_SLOTS options:MTLResourceStorageModeShared];
+                   rn_resident((__bridge void *)oh_out, true); rn_resident_commit(); RN_LOG("or hunt: on\n"); }
+    pthread_mutex_lock(&oh_mu);
+    if (oh_next - oh_done >= OH_SLOTS) { pthread_mutex_unlock(&oh_mu); return; }
+    uint64_t slot = oh_next % OH_SLOTS; oh_next++;
+    oh[slot].pipe = pipe; oh[slot].frame = ind_frame; oh[slot].t = rn_now() / 1e9;
+    pthread_mutex_unlock(&oh_mu);
+    ((uint32_t *)oh_out.contents)[slot] = 0;
+    uint32_t n = (256u << 10) / 4; uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
+    rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+    [e setComputePipelineState:oh_pso];
+    rn_bind_address((__bridge void *)e, cmd->at, RN_COMP, RN_OBJ(id<MTLBuffer>, b0).gpuAddress, 0);
+    rn_bind_address((__bridge void *)e, cmd->at, RN_COMP, oh_out.gpuAddress + 4 * slot, 1);
+    rn_bind_address((__bridge void *)e, cmd->at, RN_COMP, na, 2);
+    [e dispatchThreadgroups:MTLSizeMake((n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
+}
+static void or_hunt_report(void) {
+    static uint32_t last; static const char *lastpipe = "-"; static uint64_t lastframe; static int said;
+    pthread_mutex_lock(&oh_mu);
+    while (oh_done < oh_next) {
+        uint64_t slot = oh_done % OH_SLOTS;
+        if (oh[slot].frame + 4 > ind_frame) break;
+        uint32_t v = ((const uint32_t *)oh_out.contents)[slot];
+        if (v != last && said < 400) { said++;
+            RN_LOG("or hunt: t=%.2f mesh table checksum %08x -> %08x between %s (frame %llu) and %s (frame %llu)\n", oh[slot].t, last, v, lastpipe, (unsigned long long)lastframe,
+                   oh[slot].pipe ? oh[slot].pipe : "-", (unsigned long long)oh[slot].frame); }
+        last = v; lastpipe = oh[slot].pipe ? oh[slot].pipe : "-"; lastframe = oh[slot].frame; oh_done++;
+    }
+    pthread_mutex_unlock(&oh_mu);
 }
 // at the periodic log: walk the scans finished (older than 4 frames) in order; report where a buffer's count went up
 static void rec_scan_report(void) {
@@ -1449,6 +1736,10 @@ static bool icb_encode(RnCmd *cmd, Draw *d, uint64_t rec, uint64_t cnt, uint32_t
         RN_LOG("indirect count draws: t=%.1f a frame: %u calls, %u records run of %llu slots; so far %u records refused, %u counts over their maximum, %u calls with no commands left\n",
                now / 1e9, (uint32_t)((c[1] - p1) / frames), (uint32_t)((c[0] - p0) / frames), (unsigned long long)((sl - ps) / frames), c[2], c[3], c[4]);
         if (rec_scan_on() && scan_out) rec_scan_report();
+        if (geo_on() && geo_out) geo_report();
+        if (oh_on() && oh_out) or_hunt_report();
+        { extern void rn_list_check_tick(void); rn_list_check_tick(); }
+        if (ww_on() && ww_out) word_watch_report();
         static bool told;
         if (c[2] && !told) {
             told = true;
@@ -1575,6 +1866,55 @@ static void dry_dispatch(RnPipeline *p, uint64_t rbp, uint64_t holder) {
         RN_LOG("dry: dispatch %s: %s (%u x %u x %u groups of %llu%s)\n", p->name, what, g[0], g[1], g[2], (unsigned long long)tg, holder ? ", indirect" : "");
 }
 
+// (debugging) RT_RN_LIST_CHECK=1: the instance lists' offsets and counts (the 320-byte buffer 467026ae clears, b9ec9eee
+// lays out, 897846e5 counts up as it fills the lists and 8f3b1e6b reads) and the dispatch's own size, copied out before
+// each dispatch of the four, with no barrier of ours. When a list runs past its room: the sequence that led to it.
+#define LC_SLOTS 8192u
+#define LC_SIZE 384u
+static struct { const char *pipe; uint64_t frame; void *cmd; uint32_t groups[3]; bool ind; uint64_t push; uint32_t push2; uint64_t indoff; } lc[LC_SLOTS];
+static id<MTLBuffer> lc_out; static uint64_t lc_next, lc_done; static pthread_mutex_t lc_mu = PTHREAD_MUTEX_INITIALIZER;
+static int lc_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_LIST_CHECK") != NULL; return v; }
+static void list_check(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pipe, RnSet **sets, uint32_t nset, const uint32_t *push, uint32_t npush, RnBuffer *ind, uint64_t ind_off, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!pipe) return;
+    int w = strstr(pipe, "467026ae6c0dc3a5") ? 0 : strstr(pipe, "b9ec9eee31b35e88") ? 1 : strstr(pipe, "897846e53434d6dc") ? 2 : strstr(pipe, "8f3b1e6b235bbc20") ? 3 : -1;
+    if (w < 0 || !nset || !sets[0]) return;
+    RnBuffer *b = NULL;
+    for (uint32_t k = 0; k < sets[0]->nslot && k < 256; k++) { RnBuffer *x = sets[0]->slot[k].obj; if (sets[0]->slot[k].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && x && x->size == 0x140) b = x; }
+    if (!b || !b->mtl) return;
+    pthread_mutex_lock(&lc_mu);
+    if (!lc_out) { lc_out = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:LC_SLOTS * LC_SIZE options:MTLResourceStorageModeShared]; rn_resident((__bridge void *)lc_out, true); rn_resident_commit(); RN_LOG("list check: on\n"); }
+    if (lc_next - lc_done >= LC_SLOTS) { pthread_mutex_unlock(&lc_mu); return; }
+    uint64_t i = lc_next++ % LC_SLOTS;
+    lc[i].pipe = pipe; lc[i].frame = ind_frame; lc[i].cmd = cmd; lc[i].groups[0] = gx; lc[i].groups[1] = gy; lc[i].groups[2] = gz; lc[i].ind = ind != NULL;
+    lc[i].push = push && npush >= 2 ? *(const uint64_t *)push : 0; lc[i].push2 = push && npush >= 3 ? push[2] : 0; lc[i].indoff = ind_off;
+    pthread_mutex_unlock(&lc_mu);
+    [e copyFromBuffer:RN_OBJ(id<MTLBuffer>, b->mtl) sourceOffset:b->offset toBuffer:lc_out destinationOffset:i * LC_SIZE size:0x140];
+    if (ind && ind->mtl) [e copyFromBuffer:RN_OBJ(id<MTLBuffer>, ind->mtl) sourceOffset:ind->offset + ind_off toBuffer:lc_out destinationOffset:i * LC_SIZE + 0x140 size:12];
+}
+static void list_check_line(uint64_t j) {
+    uint64_t i = j % LC_SLOTS; const uint32_t *w = (const uint32_t *)((const uint8_t *)lc_out.contents + i * LC_SIZE);
+    char s[1400]; int k = 0;
+    for (int g = 0; g < 4; g++) { k += snprintf(s + k, sizeof s - k, " |"); for (int q = 0; q < 10; q++) k += snprintf(s + k, sizeof s - k, " %u+%u", w[g * 10 + q], w[40 + g * 10 + q]); }
+    RN_LOG("list check: #%llu frame %llu cmd %p %.9s push %llx %x groups %u %u %u%s:%s\n", (unsigned long long)j, (unsigned long long)lc[i].frame, lc[i].cmd, lc[i].pipe, (unsigned long long)lc[i].push, lc[i].push2,
+           lc[i].ind ? w[80] : lc[i].groups[0], lc[i].ind ? w[81] : lc[i].groups[1], lc[i].ind ? w[82] : lc[i].groups[2], lc[i].ind ? " (GPU)" : "", s);
+}
+static void list_check_report(void) {
+    static int said, shown;
+    pthread_mutex_lock(&lc_mu);
+    while (lc_done < lc_next) {
+        uint64_t i = lc_done % LC_SLOTS; if (lc[i].frame + 4 > ind_frame) break;
+        const uint32_t *w = (const uint32_t *)((const uint8_t *)lc_out.contents + i * LC_SIZE);
+        bool bad = false;
+        for (int q = 0; q < 40; q++) { if (w[q] + (uint64_t)w[40 + q] > 196608) bad = true; if (q % 10 < 9 && w[q] + (uint64_t)w[40 + q] > w[q + 1] && w[40 + q]) bad = true; }
+        if (lc_done > 6000 && shown < 24) { shown++; list_check_line(lc_done); }   // (what a good frame looks like)
+        if (bad && said < 3) { said++; RN_LOG("list check: t=%.2f a list past its room at #%llu; the dispatches before and after:\n", rn_now() / 1e9, (unsigned long long)lc_done);
+            for (uint64_t j = lc_done > 24 ? lc_done - 24 : 0; j < lc_done + 6 && j < lc_next; j++) list_check_line(j);
+        }
+        lc_done++;
+    }
+    pthread_mutex_unlock(&lc_mu);
+}
+
 // One compute dispatch, from plain arguments: the indirect arguments at ind+ind_off when ind is set, else gx x gy x gz
 // groups. ctx is the draw context (for the debug aids); dry_rbp / dry_holder: id Tech 8's frame, for dry_dispatch.
 static void dispatch_core(RnCmd *cmd, RnPipeline *p, uint64_t ctx, uint8_t f, RnSet **sets, uint32_t nset,
@@ -1604,9 +1944,18 @@ static void dispatch_core(RnCmd *cmd, RnPipeline *p, uint64_t ctx, uint8_t f, Rn
         }
         id<MTLComputeCommandEncoder> e = RN_OBJ(id<MTLComputeCommandEncoder>, cmd->enc);
         cmd->comp_dirty = true;   // (the engine's next barrier is encoded: rn_cmd_barrier)
+        { static int db = -1; if (db < 0) db = getenv("RT_RN_DISPATCH_BARRIER") != NULL;   // (debugging) every dispatch after everything before it
+          if (db) { rn_clamp_reset(cmd); rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE); } }
         uint64_t clamped = 0;   // (before this dispatch's own pipeline and bindings: the clamp uses the table too)
         if (ind && ind->mtl) clamped = rn_clamp_groups((__bridge void *)e, cmd, ind, ind_off);
         if (rec_scan_on()) rec_scan((__bridge id<MTL4ComputeCommandEncoder>)(__bridge void *)e, cmd, p->name, sets, nset);
+        if (oh_on()) or_hunt((__bridge id<MTL4ComputeCommandEncoder>)(__bridge void *)e, cmd, p->name, sets, nset);
+        binds_of(p->name, sets, nset);
+        if (lc_on()) list_check((__bridge id<MTL4ComputeCommandEncoder>)(__bridge void *)e, cmd, p->name, sets, nset, push_src, npush_all, ind, ind_off, gx, gy, gz);
+        if (tw_on()) table_watch((__bridge id<MTL4ComputeCommandEncoder>)(__bridge void *)e, cmd, p->name, sets, nset);
+        if (ww_on()) word_watch((__bridge id<MTL4ComputeCommandEncoder>)(__bridge void *)e, cmd, p->name, sets, nset);
+        if (geo_on()) geo_scan((__bridge id<MTL4ComputeCommandEncoder>)(__bridge void *)e, cmd, p->name, sets, nset);
+        if (ins_on()) in_snap((__bridge id<MTL4ComputeCommandEncoder>)(__bridge void *)e, cmd, p->name, sets, nset);
         if (p->structures) rn_order_structures(cmd, p->structures);   // (it traces rays: after the builds)
         const RnShaderInfo *si = p->stage[RN_COMP];
         [e setComputePipelineState:RN_OBJ(id<MTLComputePipelineState>, p->mtl)];
@@ -1809,3 +2158,5 @@ void rn_vk_dispatch(RnCmd *cmd, RnVkState *vk, RnBuffer *ind, uint64_t ind_off, 
     dispatch_core(cmd, vk->compute, 0, 0, sets, RN_SETS, vk->push, vk->push_dwords, ind, ind_off, gx, gy, gz, 0, 0);
     if (rn_block_views) rn_block_mark(cmd, sets, RN_SETS);
 }
+
+void rn_list_check_tick(void) { if (lc_on() && lc_out) list_check_report(); }

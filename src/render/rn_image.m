@@ -126,6 +126,7 @@ void I_vulkan_1_dll_vkBindImageMemory(CPU *c) {
       if (im->tex && !im->mem && !im->uncounted) rn_mem_own_tex -= im->size; im->uncounted = false; }
     im->tex = RN_RETAIN(t); im->mem = m; im->offset = off;
     { extern void rn_bind_log(const char *, void *, void *, uint64_t, uint64_t); rn_bind_log("img", im, m, off, im->size); }
+    { extern void rn_sparse_overlap(RnMemory *, uint64_t, uint64_t, const char *); rn_sparse_overlap(m, off, im->size, "an image"); }
     rn_zero_texture(im->tex);
     RET(VK_SUCCESS);
 }

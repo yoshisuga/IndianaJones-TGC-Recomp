@@ -193,6 +193,7 @@ static void copy_buffer(id<MTLBlitCommandEncoder> blit, RnRanges *ranges, uint64
     wait_for_ranges(blit, ranges, (RnRange){from, from + size}, (RnRange){to, to + size});
     [blit copyFromBuffer:s sourceOffset:sb + so toBuffer:d destinationOffset:db + dof size:size];
     stage_note(s, sb + so, size, to);
+    { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? (const uint8_t *)s.contents + sb + so : NULL, size, (__bridge void *)d, db + dof, s.storageMode == MTLStorageModeShared ? "a transfer copy" : "a transfer copy (GPU source)"); }
     if (((RnBuffer *)PTR(dst))->sparse) sparse_write((__bridge void *)d, db + dof, size);
 }
 

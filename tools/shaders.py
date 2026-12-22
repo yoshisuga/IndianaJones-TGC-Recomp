@@ -467,6 +467,34 @@ def fence_read_write(msl):
         if re.match(r'^[{}]$', line): read = set()   # (a new function)
     return '\n'.join(out)
 
+# Vulkan drops an image store outside the image (texel coordinate validation); Metal leaves it undefined, and on Apple
+# GPUs the store can land in whatever memory follows the texture (passes whose grid is rounded up past the image's
+# edge, such as the blur 25d16540d3a58f5e, store there). Every image store goes through rn_w, which checks the
+# coordinates as Vulkan does. RN_GUARD_WRITES=0: as before.
+GUARD_WRITE_HELPERS = """
+template<typename T, access A, typename V> static inline void rn_w(texture1d<T, A> t, V v, uint c) { if (c < t.get_width()) t.write(v, c); }
+template<typename T, access A, typename V> static inline void rn_w(texture1d_array<T, A> t, V v, uint c, uint s) { if (c < t.get_width() && s < t.get_array_size()) t.write(v, c, s); }
+template<typename T, access A, typename V> static inline void rn_w(texture2d<T, A> t, V v, uint2 c) { if (c.x < t.get_width() && c.y < t.get_height()) t.write(v, c); }
+template<typename T, access A, typename V> static inline void rn_w(texture2d<T, A> t, V v, uint2 c, uint l) { if (c.x < t.get_width(l) && c.y < t.get_height(l)) t.write(v, c, l); }
+template<typename T, access A, typename V> static inline void rn_w(texture2d_array<T, A> t, V v, uint2 c, uint s) { if (c.x < t.get_width() && c.y < t.get_height() && s < t.get_array_size()) t.write(v, c, s); }
+template<typename T, access A, typename V> static inline void rn_w(texture2d_array<T, A> t, V v, uint2 c, uint s, uint l) { if (c.x < t.get_width(l) && c.y < t.get_height(l) && s < t.get_array_size()) t.write(v, c, s, l); }
+template<typename T, access A, typename V> static inline void rn_w(texture3d<T, A> t, V v, uint3 c) { if (c.x < t.get_width() && c.y < t.get_height() && c.z < t.get_depth()) t.write(v, c); }
+template<typename T, access A, typename V> static inline void rn_w(texture3d<T, A> t, V v, uint3 c, uint l) { if (c.x < t.get_width(l) && c.y < t.get_height(l) && c.z < t.get_depth(l)) t.write(v, c, l); }
+template<typename T, access A, typename V> static inline void rn_w(texturecube<T, A> t, V v, uint2 c, uint f) { if (c.x < t.get_width() && c.y < t.get_height() && f < 6) t.write(v, c, f); }
+template<typename T, access A, typename V> static inline void rn_w(texturecube_array<T, A> t, V v, uint2 c, uint f, uint s) { if (c.x < t.get_width() && c.y < t.get_height() && f < 6 && s < t.get_array_size()) t.write(v, c, f, s); }
+template<typename T, access A, typename V> static inline void rn_w(texture_buffer<T, A> t, V v, uint c) { if (c < t.get_width()) t.write(v, c); }
+"""
+def guard_writes(msl):
+    if os.environ.get('RN_GUARD_WRITES') == '0' or not re.search(r'access::(write|read_write)>', msl): return msl
+    out, n = [], 0
+    for line in msl.split('\n'):
+        m = re.match(r'^(\s*)([\w.\[\]]+)\.write\((.*)\);\s*$', line)
+        if m and _balanced(m.group(3)):
+            out.append('%srn_w(%s, %s);' % (m.group(1), m.group(2), m.group(3))); n += 1
+        else: out.append(line)
+    if not n: return msl
+    return re.sub(r'(using namespace metal;\n)', lambda m: m.group(1) + GUARD_WRITE_HELPERS, '\n'.join(out), count=1)
+
 def convert(path):
     h = os.path.basename(path)[:-4]
     refl = json.loads(subprocess.run([xc, path, '--reflect'], capture_output=True, text=True, check=True).stdout)
@@ -485,7 +513,17 @@ def convert(path):
     if rq_n or cas or mm_ids:
         path = os.path.join(tempfile.mkdtemp(), h + '.spv'); open(path, 'wb').write(data)
     fn = 's_' + h
-    cmd = [xc, path, '--msl', '--msl-version', '30000', '--msl-argument-buffers', '--msl-argument-buffer-tier', '2',
+    # MSL 3.1: native texture atomics. Below it SPIRV-Cross emulates an image atomic with a hidden buffer pointer in the
+    # argument buffer slot after the image (m_<id>_atomic), which no Vulkan binding fills: the atomic ORs of the view-mask
+    # passes (0052a6d89d9efc4b and 60 others) went to whatever address that slot held, the engine's mesh table at the
+    # start of the geometry buffer, and its ruined index counts (0xaaaaaabe...) made the flashing, exploding draws in Peru.
+    cmd = [xc, path, '--msl', '--msl-version', '30100', '--msl-argument-buffers', '--msl-argument-buffer-tier', '2',
+           # Every variable starts at zero. SPIR-V may leave one unset on a path that does not matter (an atomic's result, kept by
+           # the first lane alone and broadcast from it); for -std=metal3.1 and later Metal's compiler takes the read of an
+           # unset variable as proof that the path cannot happen, and drops the simd_is_first() test before the atomic: each of
+           # the 32 lanes counted, the instance lists (897846e53434d6dc) grew 32 times too long and ran over the model states
+           # behind them (foliage flashing in Peru, garbage counts read back by the engine, GPU page faults).
+           '--force-zero-initialized-variables',
            '--rename-entry-point', ep['name'], fn, stage]
     if rt: cmd += ['--msl-discrete-descriptor-set', '7']
     # id Tech 8's bindless tables are runtime-sized arrays, which MSL only allows in device-space argument buffers
@@ -530,7 +568,7 @@ def convert(path):
     structs = set(re.findall(r'^struct (\w+)\n\{', msl, flags=re.M))
     for t, name in set(re.findall(r'volatile device (\w+)\s*[*&]\s*(\w+)', msl)):
         for rhs in re.findall(r'\b%s\)?[^;=\n]*\] = (_\w+);' % re.escape(name), msl):
-            if re.search(r'^\s+(%s) %s;' % ('|'.join(map(re.escape, structs)) or '$^', re.escape(rhs)), msl, flags=re.M):
+            if re.search(r'^\s+(%s) %s(?: = \{\})?;' % ('|'.join(map(re.escape, structs)) or '$^', re.escape(rhs)), msl, flags=re.M):
                 msl = re.sub(r'volatile (device %s\s*[*&]\s*%s\b)' % (re.escape(t), re.escape(name)), r'\1', msl)
                 break
     msl = re.sub(r'^(vertex [^\n]*?), uint gl_SubgroupSize \[\[threads_per_simdgroup\]\]\)\n\{\n',
@@ -542,6 +580,7 @@ def convert(path):
     msl = guard_loops(msl)
     msl = guard_index(msl)
     msl = fence_read_write(msl)
+    msl = guard_writes(msl)
     # A vertex at w = -inf is how a shader kills its triangles (watergbuffer: grid cells without water). Apple's
     # clipper doesn't drop those triangles; it clips them into slivers that reach the near plane (the cyan water haze
     # in the e1m1 intro). An all-NaN position makes the GPU cull every primitive that touches the vertex.
@@ -620,7 +659,7 @@ def compile_air(h):
     if os.path.exists(a) and os.path.getmtime(a) >= os.path.getmtime(m): return h, None
     # SHADER_LINES=1: line tables, so Metal's shader validation (MTL_SHADER_VALIDATION=1) names the source line of a bad access
     dbg = ['-gline-tables-only'] if os.environ.get('SHADER_LINES') else []
-    r = subprocess.run(['xcrun', 'metal', '-std=metal3.0', '-mmacosx-version-min=15.0', '-O2', *MATH, '-w'] + dbg + ['-c', m, '-o', a], capture_output=True, text=True)
+    r = subprocess.run(['xcrun', 'metal', '-std=metal3.1', '-mmacosx-version-min=15.0', '-O2', *MATH, '-w'] + dbg + ['-c', m, '-o', a], capture_output=True, text=True)
     return h, (r.stderr.strip()[:300] if r.returncode else None)
 
 if one:

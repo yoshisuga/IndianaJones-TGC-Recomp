@@ -17,6 +17,7 @@
 #include "rn_objects.h"
 #include "rn_mtl.h"
 
+int rn_sparse_index(void *mtl);
 // ---------------- memory ----------------
 // Sparse buffers (the engine's geometry, staging and shader binding table pools, 1.8 GB of address space in a level):
 // Metal 4 placement sparse buffers, whose pages are the engine's own memory where it binds some (vkQueueBindSparse)
@@ -25,7 +26,7 @@
 // of hit group records, as characters stream in), and that write lands in the page; shared, every other buffer's unbound
 // addresses read it back, the culling pass's geometry among them, and the draws it makes are garbage (the flashing). RT_RN_SPARSE_WHOLE=1: backed whole by memory of ours instead, next to the engine's, which
 // then goes unused.
-typedef struct { void *mtl; uint64_t pages; RnMemory **mem; } SparseMap;   // mem: the memory bound at each page, or NULL
+typedef struct { void *mtl; uint64_t pages; RnMemory **mem; uint64_t *at; } SparseMap;   // mem: the memory bound at each page, or NULL; at: its page there
 static SparseMap sparse_maps[16];
 int rn_nsparse;
 static void *sparse_zero;   // id<MTLHeap>: the pages of zeros, one for each sparse buffer (sparse_maps[i] has page i)
@@ -92,6 +93,67 @@ void rn_sparse_check_(void *mtl, uint64_t off, uint64_t size, const char *what) 
     }
     pthread_mutex_unlock(&sparse_mu);
 }
+// (debugging, RT_RN_JUNK_SCAN=1) CPU-visible bytes copied into a sparse geometry buffer: words that look like the
+// garbage of the bad draw records (0xAAAA....). Found there, the bad geometry comes from the CPU side.
+// (debugging, RT_RN_TABLE_WATCH=1) the copies into the first 256 KB of sparse buffer 0 (the mesh table), kept in a ring
+// for rn_table_copies to list where an entry went bad
+typedef struct { double t; uint64_t off, size; uint32_t m7; bool gpu_src; const char *what; } TableCopy;
+static TableCopy tcopy[4096]; static _Atomic uint64_t ntcopy;
+void rn_table_copies(uint64_t entry_off, uint64_t entry_size, double since) {
+    uint64_t n = ntcopy; int shown = 0;
+    for (uint64_t i = n > 4096 ? n - 4096 : 0; i < n && shown < 8; i++) { TableCopy *c = &tcopy[i % 4096];
+        if (c->t < since || c->off >= entry_off + entry_size || c->off + c->size <= entry_off) continue;
+        shown++; RN_LOG("table watch:   t=%.2f %s 0x%llx + 0x%llx%s, its index count word 0x%08x\n", c->t, c->what, (unsigned long long)c->off, (unsigned long long)c->size,
+                        c->gpu_src ? " (from GPU memory: not readable here)" : "", c->m7); }
+    if (!shown) RN_LOG("table watch:   no copy wrote it since t=%.2f\n", since);
+}
+void rn_junk_scan(const void *src, uint64_t size, void *dst_mtl, uint64_t dst_off, const char *what) {
+    static int on = -1, table = 0; static uint64_t watch = UINT64_MAX;
+    if (on < 0) { on = getenv("RT_RN_JUNK_SCAN") != NULL; const char *w = getenv("RT_RN_WORD_WATCH"); if (w) { watch = strtoull(w, NULL, 16) & ~3ull; on = 1; }
+                  table = getenv("RT_RN_TABLE_WATCH") != NULL; if (table) on = 1; }
+    if (table && dst_mtl && dst_off < (256u << 10) && rn_sparse_index(dst_mtl) == 0) {
+        uint64_t i = ntcopy++; TableCopy *c = &tcopy[i % 4096];
+        uint64_t e0 = dst_off / 80 * 80 + 28;   // (the index count of the first entry it touches, if the copy holds it)
+        c->t = rn_now() / 1e9; c->off = dst_off; c->size = size; c->gpu_src = !src; c->what = what;
+        c->m7 = src && e0 >= dst_off && e0 + 4 <= dst_off + size ? ((const uint32_t *)src)[(e0 - dst_off) / 4] : 0;
+    }
+    if (watch != UINT64_MAX && dst_mtl && dst_off <= watch && watch + 4 <= dst_off + size) {
+        static _Atomic int said; int bi = rn_sparse_index(dst_mtl);
+        if (bi == 0 && said++ < 40) RN_LOG("word watch: t=%.1f %s writes the word: 0x%08x (copy at 0x%llx + 0x%llx)\n", rn_now() / 1e9, what,
+                                          src ? ((const uint32_t *)src)[(watch - dst_off) / 4] : 0, (unsigned long long)dst_off, (unsigned long long)size);
+    }
+    if (!on || !src || !size || !dst_mtl || !getenv("RT_RN_JUNK_SCAN")) return;
+    pthread_mutex_lock(&sparse_mu); SparseMap *m = sparse_map(dst_mtl); int bi = m ? (int)(m - sparse_maps) : -1; pthread_mutex_unlock(&sparse_mu);
+    if (bi < 0 || bi > 2) return;
+    const uint32_t *w = src; uint64_t n = size / 4, junk = 0, first = 0;
+    for (uint64_t i = 0; i < n; i++) if ((w[i] >> 16) == 0xAAAA && !junk++) first = i;
+    static _Atomic uint64_t copies, bytes, hits; static _Atomic int said;
+    copies++; bytes += size;
+    if (junk) { hits++; if (said++ < 60) { const uint32_t *q = w + (first & ~3ull);
+        RN_LOG("junk scan: t=%.1f %s into geometry buffer %d at 0x%llx + 0x%llx: %llu words like 0xAAAA....; at 0x%llx: %08x %08x %08x %08x (so far %llu of %llu copies, %llu MB)\n",
+               rn_now() / 1e9, what, bi, (unsigned long long)dst_off, (unsigned long long)size, (unsigned long long)junk, (unsigned long long)(first * 4), q[0], q[1], q[2], q[3],
+               (unsigned long long)hits, (unsigned long long)copies, (unsigned long long)(bytes >> 20)); } }
+    else if (copies % 20000 == 0) RN_LOG("junk scan: %llu copies into geometry buffers (%llu MB), %llu with such words\n", (unsigned long long)copies, (unsigned long long)(bytes >> 20), (unsigned long long)hits);
+}
+// (debugging) a buffer or image placed in memory whose pages a sparse buffer maps: both write the same bytes
+void rn_sparse_overlap(RnMemory *mem, uint64_t off, uint64_t size, const char *what) {
+    static _Atomic int said; static _Atomic uint64_t hits;
+    if (!mem || !size || said >= 40 || !rn_nsparse) return;
+    uint64_t p0 = off / RN_SPARSE_PAGE, p1 = (off + size - 1) / RN_SPARSE_PAGE;
+    pthread_mutex_lock(&sparse_mu);
+    for (int i = 0; i < 16; i++) { SparseMap *o = &sparse_maps[i]; if (!o->mtl || !o->at) continue;
+        for (uint64_t p = 0; p < o->pages; p++) if (o->mem[p] == mem && o->at[p] >= p0 && o->at[p] <= p1) {
+            hits++; if (said++ < 40) RN_LOG("sparse: ALIAS: %s placed at memory %p + 0x%llx (0x%llx bytes), whose page %llu buffer %d maps at page %llu (%llu so far)\n",
+                what, (void *)mem, (unsigned long long)off, (unsigned long long)size, (unsigned long long)o->at[p], i, (unsigned long long)p, (unsigned long long)hits);
+            i = 16; break; } }
+    pthread_mutex_unlock(&sparse_mu);
+}
+void *rn_sparse_mtl(int i) { return i >= 0 && i < 16 ? sparse_maps[i].mtl : NULL; }   // (debugging) id<MTLBuffer> of sparse buffer i
+int rn_sparse_index(void *mtl) {   // (debugging) which sparse buffer, -1 none
+    if (!mtl) return -1;
+    pthread_mutex_lock(&sparse_mu); SparseMap *m = sparse_map(mtl); int i = m ? (int)(m - sparse_maps) : -1; pthread_mutex_unlock(&sparse_mu);
+    return i;
+}
 static bool rn_sparse(void) {
     static int on = -1;
     if (on < 0) {
@@ -129,7 +191,16 @@ static void sparse_pages(SparseMap *s, uint64_t first, uint64_t count, RnMemory 
                                        rn_now() / 1e9, mem ? "remaps" : "unbinds", (unsigned long long)had, (unsigned long long)count, (int)(s - sparse_maps),
                                        (unsigned long long)first, (unsigned long long)binds, (unsigned long long)unbinds, (unsigned long long)remaps);
     }
+    if (mem) {   // (debugging) that memory mapped at another page already: two addresses write the same bytes
+        static _Atomic int said; static _Atomic uint64_t dups;
+        for (int i = 0; i < 16 && said < 40; i++) { SparseMap *o = &sparse_maps[i]; if (!o->mtl || !o->at) continue;
+            for (uint64_t p = 0; p < o->pages; p++) if (o->mem[p] == mem && o->at[p] >= at && o->at[p] < at + count && !(o == s && p - first == o->at[p] - at)) {
+                dups++; if (said++ < 40) RN_LOG("sparse: ALIAS: buffer %d page %llu <- memory %p page %llu, which buffer %d page %llu already maps (%llu so far)\n",
+                    (int)(s - sparse_maps), (unsigned long long)(first + (o->at[p] - at)), (void *)mem, (unsigned long long)o->at[p], i, (unsigned long long)p, (unsigned long long)dups);
+                break; } }
+    }
     for (uint64_t p = first; p < first + count; p++) {
+        if (s->at) s->at[p] = mem ? at + (p - first) : 0;
         replaces |= s->mem[p] != NULL;
         sparse_bound += (mem != NULL) - (s->mem[p] != NULL);
         s->mem[p] = mem;
@@ -220,7 +291,7 @@ static id<MTLBuffer> sparse_buffer(id<MTLDevice> dev, uint64_t size, MTLResource
         rn_resident((__bridge void *)b, true);
         rn_resident_commit();
         s->pages = length / RN_SPARSE_PAGE;
-        s->mem = calloc(s->pages, sizeof *s->mem);
+        s->mem = calloc(s->pages, sizeof *s->mem); s->at = calloc(s->pages, sizeof *s->at);
         bool ordered = true;   // (nothing uses it yet)
         s->mtl = (__bridge void *)b;
         RN_LOG("sparse: buffer %d (%llu MB) at GPU 0x%llx\n", (int)(s - sparse_maps), (unsigned long long)(length >> 20), (unsigned long long)b.gpuAddress);
@@ -286,6 +357,7 @@ void I_vulkan_1_dll_vkAllocateMemory(CPU *c) {
                                                  MTLResourceHazardTrackingModeUntracked];
         if (!b) { free(m); RN_LOG("vkAllocateMemory: no buffer of %llu bytes\n", (unsigned long long)ai->allocationSize); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
         m->buffer = RN_RETAIN(b); m->map = b.contents;
+        { extern void rn_hunt_mem(RnMemory *, bool); rn_hunt_mem(m, true); }
         rn_resident(m->buffer, true);
     }
     uint64_t t = mem_total += ai->allocationSize;
@@ -299,6 +371,7 @@ void I_vulkan_1_dll_vkFreeMemory(CPU *c) {
     RnMemory *m = PTR(A1);
     if (!m) return;
     rn_bind_log("-mem", m, m, 0, m->size);
+    if (m->map) { extern void rn_hunt_mem(RnMemory *, bool); rn_hunt_mem(m, false); }
     mem_total -= m->size;
     sparse_forget(m);
     if (m->heap) rn_mem_heap -= m->size; else rn_mem_shared -= m->size;
@@ -420,6 +493,7 @@ void I_vulkan_1_dll_vkBindBufferMemory(CPU *c) {
         if (!mb) { RN_LOG("vkBindBufferMemory: placing %llu bytes at %llu failed\n", (unsigned long long)b->size, (unsigned long long)off); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
         b->mtl = RN_RETAIN(mb); b->offset = 0; b->heap_off = off; rn_mem_placed_buf += b->size;
         rn_bind_log("buf", b, m, off, b->size);
+        rn_sparse_overlap(m, off, b->size, "a buffer");
         if (b->size >= (8u << 20)) { static _Atomic int said; if (said++ < 60) RN_LOG("buffer: %llu MB (usage 0x%x) at GPU 0x%llx (heap memory %p + 0x%llx)\n",
             (unsigned long long)(b->size >> 20), b->usage, (unsigned long long)mb.gpuAddress, (void *)m, (unsigned long long)off); }
     } else {

@@ -73,6 +73,50 @@ void rn_copy_image(uint64_t cmdh, uint64_t src, uint64_t dst, uint32_t count, ui
 
 // buffer -> buffer copies the engine records in a command buffer (its image streamer's staging, frame contexts):
 // cmd, src / dst buffer handles, count VkBufferCopy regions
+// (debugging) RT_RN_LIST_HUNT=1: the copies the GPU makes into CPU-visible memory, and, when the engine reads a garbage
+// count (rn_vk_indy.m), a search of that memory for the ascending index lists that ruin it: where each run lies, how
+// far it goes, and which copy brought it (its source: which buffer, where in which memory; see RT_RN_BIND_LOG)
+typedef struct { double t; RnMemory *mem; uint64_t off, size, src_off; RnBuffer *src, *dst; } HuntCopy;
+static HuntCopy hunt[65536]; static _Atomic uint64_t nhunt;
+static RnMemory *hunt_mems[4096]; static int nhunt_mems; static pthread_mutex_t hunt_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool hunt_on(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_LIST_HUNT") != NULL; return v; }
+void rn_hunt_mem(RnMemory *m, bool add) {
+    if (!hunt_on()) return;
+    pthread_mutex_lock(&hunt_mu);
+    if (add) { if (nhunt_mems < 4096) hunt_mems[nhunt_mems++] = m; }
+    else for (int i = 0; i < nhunt_mems; i++) if (hunt_mems[i] == m) { hunt_mems[i] = hunt_mems[--nhunt_mems]; break; }
+    pthread_mutex_unlock(&hunt_mu);
+}
+static void hunt_copy(RnBuffer *sb, RnBuffer *db, uint64_t src_off, uint64_t dst_off, uint64_t size) {
+    if (!db->mem || !db->mem->map) return;
+    HuntCopy *h = &hunt[nhunt++ % 65536]; *h = (HuntCopy){rn_now() / 1e9, db->mem, dst_off, size, src_off, sb, db};
+}
+void rn_list_hunt(uint32_t want, uint32_t next) {   // want: the garbage count; next: the word 1..16 after it (0: any)
+    static _Atomic int times; if (!hunt_on() || times++ >= 6) return;
+    pthread_mutex_lock(&hunt_mu);
+    int said = 0; double now = rn_now() / 1e9;
+    for (int i = 0; i < nhunt_mems; i++) { RnMemory *m = hunt_mems[i]; const uint32_t *w = m->map; uint64_t n = m->size / 4;
+        for (uint64_t k = 0; k + 24 < n && said < 12; k++) {
+            if (w[k] != want) continue;
+            bool near = false; for (int q = 1; q <= 16; q++) near = near || (w[k + q] == next);
+            if (!near) continue;
+            uint64_t a = k, e = k;   // the whole stretch of words like it (0x4000..0x40000) about it
+            while (a > 0 && w[a - 1] > 0x4000 && w[a - 1] < 0x40000) a--;
+            while (e + 1 < n && w[e + 1] > 0x4000 && w[e + 1] < 0x40000) e++;
+            said++;
+            RN_LOG("list hunt: t=%.2f %x at memory %p (%llu KB, type %u) + 0x%llx, in %llu such words from 0x%llx: %x %x %x %x .. %x %x %x; before %x %x %x %x, after %x %x %x %x\n", now, want, (void *)m, (unsigned long long)(m->size >> 10), m->type,
+                   (unsigned long long)(k * 4), (unsigned long long)(e - a + 1), (unsigned long long)(a * 4), w[a], w[a + 1], w[a + 2], w[a + 3], w[e - 2], w[e - 1], w[e],
+                   a > 3 ? w[a - 4] : 0, a > 3 ? w[a - 3] : 0, a > 3 ? w[a - 2] : 0, a > 3 ? w[a - 1] : 0, w[e + 1], w[e + 2], w[e + 3], w[e + 4]);
+            uint64_t c = nhunt; int found = 0;
+            for (uint64_t j = c; j-- > (c > 65536 ? c - 65536 : 0) && found < 3; ) { HuntCopy *h = &hunt[j % 65536];
+                if (h->mem != m || h->off > k * 4 || h->off + h->size <= k * 4) continue;
+                found++; RN_LOG("list hunt:   copied t=%.3f to 0x%llx + 0x%llx (buffer %llu bytes at 0x%llx) from buffer %p (%llu bytes, usage 0x%x) + 0x%llx in memory %p + 0x%llx\n", h->t, (unsigned long long)h->off, (unsigned long long)h->size,
+                                (unsigned long long)h->dst->size, (unsigned long long)h->dst->offset, (void *)h->src, (unsigned long long)h->src->size, h->src->usage, (unsigned long long)(h->src_off - h->src->offset), (void *)h->src->mem, (unsigned long long)h->src->heap_off); }
+            if (!found) RN_LOG("list hunt:   no copy into it seen\n");
+        } }
+    RN_LOG("list hunt: %d found in %d shared memories, %.2f s\n", said, nhunt_mems, rn_now() / 1e9 - now);
+    pthread_mutex_unlock(&hunt_mu);
+}
 void rn_copy_buffer(uint64_t cmdh, uint64_t src, uint64_t dst, uint32_t count, uint64_t regions) {
     RnCmd *cmd = PTR(cmdh);
     RnBuffer *sb = PTR(src), *db = PTR(dst);
@@ -92,12 +136,14 @@ void rn_copy_buffer(uint64_t cmdh, uint64_t src, uint64_t dst, uint32_t count, u
                     (unsigned long long)so, (unsigned long)s.length, (unsigned long long)dof, (unsigned long)d.length, (unsigned long long)r->size);
                 continue;
             }
+            if (hunt_on()) hunt_copy(sb, db, so, dof, r->size);
             if (!b) b = blit_for(cmd, sb->mtl, db->mtl);
             rn_sparse_cmd = cmd; rn_sparse_check(sb->mtl, so, r->size, "a copy (source)"); rn_sparse_check(db->mtl, dof, r->size, "a copy (destination)"); rn_sparse_cmd = NULL;
             { uint64_t snap_off; void *snap_buf = rn_stage_snap(cmd, (__bridge void *)s, so, r->size, &snap_off);
               if (snap_buf) [b copyFromBuffer:(__bridge id<MTLBuffer>)snap_buf sourceOffset:snap_off toBuffer:d destinationOffset:dof size:r->size];
               else [b copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:dof size:r->size]; }
             rn_stage_note(cmd, (__bridge void *)s, so, r->size, d.gpuAddress + dof);
+            { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? (const uint8_t *)s.contents + so : NULL, r->size, db->mtl, dof, s.storageMode == MTLStorageModeShared ? "an engine copy" : "an engine copy (GPU source)"); }
         }
     }
 }
@@ -239,5 +285,7 @@ void rn_fill_buffer(uint64_t cmdh, uint64_t buffer, uint64_t off, uint64_t size,
         }
     }
 }
+// vkCmdFillBuffer(cmd, buffer, offset, size, data): Dark Ages' call sites are patched to rn_fill_buffer; Indy's six come here
+void I_vulkan_1_dll_vkCmdFillBuffer(CPU *c) { rn_fill_buffer(A0, A1, A2, A3, (uint32_t)AN(4)); RET(0); }
 void I_vulkan_1_dll_vkCmdCopyBuffer(CPU *c) { rn_copy_buffer(A0, A1, A2, (uint32_t)A3, AN(4)); RET(0); }
 void I_vulkan_1_dll_vkCmdCopyImage(CPU *c) { rn_copy_image(A0, A1, A3, (uint32_t)AN(5), AN(6)); RET(0); }

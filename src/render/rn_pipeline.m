@@ -112,7 +112,7 @@ static void load(void) {
             for (NSUInteger i = 0; i < srcs.count; i++) {
                 NSString *f = names[i];
                 MTLCompileOptions *o = [MTLCompileOptions new];
-                o.languageVersion = [f hasPrefix:@"rt"] ? MTLLanguageVersion3_1 : MTLLanguageVersion3_0;   // (as tools/shaders.py compiles them)
+                o.languageVersion = MTLLanguageVersion3_1;   // (as tools/shaders.py compiles them: native texture atomics)
                 o.mathMode = MTLMathModeSafe;   // (no fast math: NaN must not end loops differently than on Vulkan)
                 [gpu newLibraryWithSource:srcs[i] options:o completionHandler:^(id<MTLLibrary> l, NSError *e) {
                     pthread_mutex_lock(&src_mu);
@@ -257,7 +257,7 @@ void rn_shader_late(uint64_t hash, const void *spirv, size_t size, const char *n
     if (f) fclose(f);
     @autoreleasepool {
         NSString *src = [NSString stringWithContentsOfFile:@(msl) encoding:NSUTF8StringEncoding error:nil];
-        MTLCompileOptions *o = [MTLCompileOptions new]; o.languageVersion = MTLLanguageVersion3_0; o.mathMode = MTLMathModeSafe;
+        MTLCompileOptions *o = [MTLCompileOptions new]; o.languageVersion = MTLLanguageVersion3_1; o.mathMode = MTLMathModeSafe;
         NSError *e = nil;
         id<MTLLibrary> lib = src ? [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newLibraryWithSource:src options:o error:&e] : nil;
         char fnname[64]; snprintf(fnname, sizeof fnname, "n%016llx::s_%016llx", (unsigned long long)hash, (unsigned long long)hash);
