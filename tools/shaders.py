@@ -495,6 +495,23 @@ def guard_writes(msl):
     if not n: return msl
     return re.sub(r'(using namespace metal;\n)', lambda m: m.group(1) + GUARD_WRITE_HELPERS, '\n'.join(out), count=1)
 
+# The engine's texture tables are one descriptor set: binding 0 the 2D images, 1 the cubes, 2 the volumes, each indexed
+# from 0. SPIRV-Cross gives a set one runtime-sized array: a second one ("Overlapping binding") it reads through a cast of
+# the first, from the first's own start, so a volume's index found a 2D image (the hair density volumes that darken skin
+# under hair: a small 2D texture read as solid hair, and faces came out black). The renderer writes the whole set as one
+# run, in binding order (rn_draw.m, encode_set), so a later table begins after the ones before it. The sizes are the
+# engine's; rn_descriptor.m checks them against the layouts it creates.
+TABLE_BASE = {0: 0, 1: 65536, 2: 65536 + 4096}
+def table_bases(msl, binding):
+    err = []
+    def fix(m):
+        this, first = binding.get(m.group(2)), binding.get(m.group(5))
+        if first != 0 or this not in TABLE_BASE: err.append('table %s over %s' % (this, first)); return m.group(0)
+        return '%s_%s {%s(&%s.m_%s) + %d};' % (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), TABLE_BASE[this])
+    msl = re.sub(r'(spvDescriptorArray<[^;{}]*> )_(\d+) \{(reinterpret_cast<const device spvDescriptor<[^;{}]*>\*>)\(&(\w+)\.m_(\d+)\)\};', fix, msl)
+    left = [l for l in msl.split('\n') if 'reinterpret_cast<const device spvDescriptor<' in l and ') + ' not in l]
+    return msl, ('texture tables: ' + '; '.join(err or left)[:160]) if err or left else None
+
 def convert(path):
     h = os.path.basename(path)[:-4]
     refl = json.loads(subprocess.run([xc, path, '--reflect'], capture_output=True, text=True, check=True).stdout)
@@ -533,6 +550,11 @@ def convert(path):
     if r.returncode: return h, None, r.stderr.strip()[:200]
     # Metal has no doubles: the few shaders that use them (number formatting) run in float
     msl = re.sub(r'\bdouble([234]?)\b', r'float\1', r.stdout)
+    var_binding = {}
+    for k in ('textures', 'separate_images'):
+        for v in refl.get(k, []):
+            m = re.search(r'(\d+)$', v['name'])
+            if m: var_binding[m.group(1)] = v['binding']
     msl = re.sub(r'^intersection_params spvMakeIntersectionParams\(', 'static inline intersection_params spvMakeIntersectionParams(', msl, flags=re.M)   # (one per shader: no external symbol)
     # every structure the renderer builds holds triangles (rn_rt.m): telling the query so lets the GPU skip the
     # bounding-box and curve paths, as the trace kernel already does (rt_glue.py)
@@ -577,6 +599,8 @@ def convert(path):
     # driver id Tech 8 ships for); SPIRV-Cross writes Metal's fast:: ones, which may pass the NaN on. Loops that end on
     # a clamped bound (strandsrasterizesegments, computecloudshadowlut) then never end and hang the GPU
     msl = re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl)
+    msl, tab_err = table_bases(msl, var_binding)
+    if tab_err: return h, None, tab_err
     msl = guard_loops(msl)
     msl = guard_index(msl)
     msl = fence_read_write(msl)

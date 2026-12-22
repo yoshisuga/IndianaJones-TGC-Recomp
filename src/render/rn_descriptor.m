@@ -33,6 +33,11 @@ void I_vulkan_1_dll_vkCreateDescriptorSetLayout(CPU *c) {
     qsort(l->bind, l->nbind, sizeof *l->bind, by_binding);
     for (uint32_t i = 0; i < l->nbind; i++) { l->first[i] = l->nslot; l->nslot += l->bind[i].descriptorCount; }
     l->variable_last = l->nbind && l->bind[l->nbind - 1].binding == variable_binding;
+    // the texture tables (2D, cube, volume): the shaders have their sizes built in (tools/shaders.py, TABLE_BASE)
+    if (l->nbind >= 3 && l->bind[0].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && l->bind[0].descriptorCount >= 4096 &&
+        (l->bind[2].binding != 2 || l->first[1] != 65536 || l->first[2] != 65536 + 4096)) {
+        static _Atomic int said; if (said++ < 4) RN_LOG("texture tables: the cubes begin at %u and the volumes at %u, the shaders expect 65536 and 69632 (TABLE_BASE in tools/shaders.py)\n", l->first[1], l->first[2]);
+    }
     *(uint64_t *)PTR(A3) = RN_TOKEN(l);
     RET(VK_SUCCESS);
 }
@@ -114,6 +119,23 @@ void I_vulkan_1_dll_vkFreeDescriptorSets(CPU *c) {
 }
 
 // ---------------- updates ----------------
+// (debugging) RT_RN_TABLE_TRACE=n: what the engine writes into the first n slots of its bindless texture tables, and
+// every 3D image in any slot of them
+static void table_trace(RnSet *s, uint32_t slot, const char *how) {
+    static int n = -2;
+    if (n == -2) { const char *e = getenv("RT_RN_TABLE_TRACE"); n = e ? atoi(e) : -1; }
+    if (n < 0 || s->nslot < 4096) return;
+    const RnSlot *d = &s->slot[slot];
+    if (d->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && d->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) return;
+    RnImageView *v = d->obj; RnImage *im = v ? v->image : NULL;
+    bool vol = im && im->ci.imageType == VK_IMAGE_TYPE_3D;
+    if (slot >= (uint32_t)n && !vol) return;
+    static _Atomic int said; if (said++ >= 4000) return;
+    id<MTLTexture> t = v ? RN_OBJ(id<MTLTexture>, v->tex) : nil;
+    RN_LOG("table %p slot %u (%s): view %p, image %p %ux%ux%u format %d, view type %d, Metal type %lu %lux%lux%lu\n", (void *)s, slot, how, (void *)v, (void *)im,
+           im ? im->ci.extent.width : 0, im ? im->ci.extent.height : 0, im ? im->ci.extent.depth : 0, im ? im->ci.format : 0, v ? v->ci.viewType : -1,
+           (unsigned long)t.textureType, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth);
+}
 static void write_one(RnSet *s, uint32_t slot, VkDescriptorType t, const VkWriteDescriptorSet *w, uint32_t k) {
     RnSlot *d = &s->slot[slot];
     d->type = t;
@@ -151,7 +173,7 @@ void I_vulkan_1_dll_vkUpdateDescriptorSets(CPU *c) {
         // rule): slots are contiguous in binding order, so it is one run of slots
         uint32_t slot = rn_slot_of(s->layout, w->dstBinding, w->dstArrayElement, s->nslot);
         for (uint32_t k = 0; k < w->descriptorCount && slot != UINT32_MAX && slot + k < s->nslot; k++)
-            write_one(s, slot + k, w->descriptorType, w, k);
+            { write_one(s, slot + k, w->descriptorType, w, k); table_trace(s, slot + k, "write"); }
         __atomic_store_n(&s->version, next_version(), __ATOMIC_RELEASE);
     }
     for (uint32_t i = 0; i < (uint32_t)A3; i++) {
@@ -160,7 +182,7 @@ void I_vulkan_1_dll_vkUpdateDescriptorSets(CPU *c) {
         uint32_t a = rn_slot_of(src->layout, cp->srcBinding, cp->srcArrayElement, src->nslot);
         uint32_t b = rn_slot_of(dst->layout, cp->dstBinding, cp->dstArrayElement, dst->nslot);
         for (uint32_t k = 0; k < cp->descriptorCount && a != UINT32_MAX && b != UINT32_MAX && a + k < src->nslot && b + k < dst->nslot; k++)
-            dst->slot[b + k] = src->slot[a + k];
+            { dst->slot[b + k] = src->slot[a + k]; table_trace(dst, b + k, "copy"); }
         __atomic_store_n(&dst->version, next_version(), __ATOMIC_RELEASE);
     }
 }
