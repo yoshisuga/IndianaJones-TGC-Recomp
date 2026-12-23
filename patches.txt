@@ -14,6 +14,12 @@
 # shows it again; back in front, it hides it once. Each Cmd-Tab left the count one higher, so it never went below zero
 # again: the pointer counted as visible and the Mac's own was moved to the center every frame. Only the arrow is set here.
 14072ad93 R_rsp += 8; { C.rsp = R_rsp; return; }
+# F_14072b160 takes the mouse (hides the pointer, then moves it to the center on every mouse message) and releases it. It
+# can release twice in a row (F_14072b120, input suspended, while already released), which left the ShowCursor count one
+# too high for good, as above. Its three ShowCursor calls set the pointer shown or hidden outright.
+14072b26d { extern void rt_cursor_show_set(int); rt_cursor_show_set((int)(R_rcx & 0xff) != 0); }
+14072b45a { extern void rt_cursor_show_set(int); rt_cursor_show_set(0); }
+14072b4e3 { extern void rt_cursor_show_set(int); rt_cursor_show_set(1); }
 # F_1408944b0 (every view, each frame) follows each model instance's entry in the scene's table of lists {pointer, count},
 # by its object's place (instance + 0x1e8). The game never clears that 1.5 MB table: Windows hands a block that big over
 # zeroed. Ours came back used after a map was loaded again, and a leftover entry crashed it at 1408946a7. The runtime
