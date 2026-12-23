@@ -30,5 +30,7 @@ const RtGame rt_game = {
     .virtual_cursor = 1,
     // Temporal anti-aliasing off (r_antialiasing 4 is the game's default): its resolve smears and flashes on this
     // renderer (every other frame blurred, some frames one flat color) until that pass is fixed
-    .extra_args = (const char *const[]){ "+set", "r_antialiasing", "0", NULL },
+    // No safe-mode question after a session that didn't end cleanly: the runtime answers "Yes" to every message box, and
+    // safe mode deletes the saved video settings (TheGreatCircleConfig.local), so they were lost at every launch
+    .extra_args = (const char *const[]){ "+set", "r_antialiasing", "0", "+set", "com_safemodeCheckAfterCrash", "0", NULL },
 };
