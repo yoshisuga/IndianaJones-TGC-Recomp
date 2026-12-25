@@ -283,7 +283,7 @@ static void peek_frame(int f) {
             const Peek *pk = &peeks[i];
             snprintf(path, sizeof path, "%s/%02u-%s-%c-s%ub%u-%ux%u-f%u-step%u.f32", dir, i, peek_name[pk->which], pk->kind, pk->set, pk->binding, pk->w, pk->h, pk->fmt, pk->step);
             FILE *o = fopen(path, "wb");
-            if (o) { fwrite((const uint8_t *)peek_buf.contents + pk->off, 16, (size_t)pk->ow * pk->oh, o); fclose(o); }
+            if (o) { fwrite(((const uint8_t *)rn_contents(peek_buf)) + pk->off, 16, (size_t)pk->ow * pk->oh, o); fclose(o); }
             if (ix) fprintf(ix, "%s %c set %u binding %u %ux%u fmt %u step %u out %ux%u class %d label %s\n", strrchr(path, '/') + 1, pk->kind, pk->set,
                             pk->binding, pk->w, pk->h, pk->fmt, pk->step, pk->ow, pk->oh, peek_class((MTLPixelFormat)pk->fmt), pk->label[0] ? pk->label : "-");
         }
@@ -354,7 +354,7 @@ void rn_nan_after_dispatch(RnCmd *cmd, void *enc, const char *name, const RnShad
             Entry *en = &entries[i];
             snprintf(en->name, sizeof en->name, "%s", name);
             en->w = (uint32_t)t.width; en->h = (uint32_t)t.height; en->fmt = (uint32_t)t.pixelFormat; en->field = fl->binding; en->cmd = cmd;
-            uint32_t *c = (uint32_t *)counts.contents + 8 * i;
+            uint32_t *c = ((uint32_t *)rn_contents(counts)) + 8 * i;
             c[0] = c[1] = c[6] = c[7] = 0; c[2] = c[3] = UINT32_MAX; c[4] = c[5] = 0;
             uint8_t *cpu; uint64_t arg = rn_ring_gpu(8, &cpu);
             MTLResourceID rid = t.gpuResourceID; memcpy(cpu, &rid, 8);
@@ -414,7 +414,7 @@ void rn_nan_draw_sets(RnCmd *cmd, const char *name, RnSet **sets, uint32_t nset)
     if (!ub || !ub->mtl) return;
     id<MTLBuffer> __unsafe_unretained um = RN_OBJ(id<MTLBuffer>, ub->mtl);
     if (um.storageMode != MTLStorageModeShared) return;
-    const uint8_t *k = (const uint8_t *)um.contents + ub->offset + set->slot[s0].offset;
+    const uint8_t *k = ((const uint8_t *)rn_contents(um)) + ub->offset + set->slot[s0].offset;
     uint32_t frame; float m104, m105, m112, m113;
     memcpy(&frame, k + 740, 4); memcpy(&m104, k + 932, 4); memcpy(&m105, k + 936, 4); memcpy(&m112, k + 964, 4); memcpy(&m113, k + 968, 4);
     uint32_t i = atomic_fetch_add(&npart, 1);
@@ -429,7 +429,7 @@ void rn_nan_draw_sets(RnCmd *cmd, const char *name, RnSet **sets, uint32_t nset)
         uint64_t range = set->slot[s42].range == VK_WHOLE_SIZE ? pb->size - set->slot[s42].offset : set->slot[s42].range;
         part[i].sat = RN_OBJ(id<MTLBuffer>, pb->mtl).gpuAddress + pb->offset + set->slot[s42].offset;
         part[i].nsat = (uint32_t)MIN(range / 284, 1u << 20);
-        memset((uint8_t *)sat_out.contents + 32 * i, 0, 32);
+        memset(((uint8_t *)rn_contents(sat_out)) + 32 * i, 0, 32);
     }
     if ((part[i].src || part[i].sat) && npart_pending < PART_MAX) part_pending[npart_pending++] = i;
     RN_LOG("nan: particle draw %u %s: frame %u (slot %u), m104 %g, m105 %g, m112 %g, m113 %g, exposure buffer %s\n", i, name, frame, frame % 3,
@@ -484,7 +484,7 @@ void rn_nan_pass_end(RnCmd *cmd) {
         Entry *en = &entries[i];
         snprintf(en->name, sizeof en->name, "pass %.40s .. %.40s (%u)", pass_first, pass_last, draws);
         en->w = (uint32_t)t.width; en->h = (uint32_t)t.height; en->fmt = (uint32_t)t.pixelFormat; en->field = 100 + k; en->cmd = cmd;
-        uint32_t *c = (uint32_t *)counts.contents + 8 * i;
+        uint32_t *c = ((uint32_t *)rn_contents(counts)) + 8 * i;
         c[0] = c[1] = c[6] = c[7] = 0; c[2] = c[3] = UINT32_MAX; c[4] = c[5] = 0;
         uint8_t *cpu; uint64_t arg = rn_ring_gpu(8, &cpu);
         MTLResourceID rid = t.gpuResourceID; memcpy(cpu, &rid, 8);
@@ -507,7 +507,7 @@ void rn_nan_frame(int f) {
         char path[1024]; snprintf(path, sizeof path, "%s/Library/Caches/IndianaJonesTGC-recomp/nan-%d.txt", getenv("HOME") ? getenv("HOME") : "/tmp", s);
         FILE *out = fopen(path, "w");
         for (uint32_t i = 0; i < n; i++) {
-            const uint32_t *c = (const uint32_t *)counts.contents + 8 * i;
+            const uint32_t *c = ((const uint32_t *)rn_contents(counts)) + 8 * i;
             const Entry *en = &entries[i];
             if (out) fprintf(out, "%u %s binding %u %ux%u fmt %u cmd %p: %u NaN, %u inf, %u negative of %u, box %u,%u-%u,%u\n", i, en->name, en->field, en->w, en->h, en->fmt,
                              en->cmd, c[0], c[1], c[7], c[6], c[2], c[3], c[4], c[5]);
@@ -523,12 +523,12 @@ void rn_nan_frame(int f) {
         if (out) fclose(out);
         for (uint32_t i = 0; i < MIN(atomic_load(&npart), PART_MAX); i++) {
             if (part[i].sat && sat_out) {
-                const uint32_t *b = (const uint32_t *)sat_out.contents + 8 * i; float mx; memcpy(&mx, &b[7], 4);
+                const uint32_t *b = ((const uint32_t *)rn_contents(sat_out)) + 8 * i; float mx; memcpy(&mx, &b[7], 4);
                 RN_LOG("nan: particle draw %u: saturation of %u records: <0 %u, 0-1 %u, 1-2 %u, 2-4 %u, 4-8 %u, >=8 %u, NaN %u, largest %g\n",
                        i, part[i].nsat, b[0], b[1], b[2], b[3], b[4], b[5], b[6], mx);
             }
             if (!part[i].src || !part_out) continue;
-            const float *x = (const float *)part_out.contents + 16 * i;
+            const float *x = ((const float *)rn_contents(part_out)) + 16 * i;
             RN_LOG("nan: particle draw %u: exposure buffer %g %g %g %g | %g %g %g %g (frame %u reads slot %u)\n", i, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
                    part[i].frame, part[i].frame % 3);
         }

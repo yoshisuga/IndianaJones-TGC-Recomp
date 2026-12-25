@@ -98,7 +98,7 @@ static bool spill_alloc(uint32_t size, uint8_t **cpu, id<MTLBuffer> __unsafe_unr
         if (!s) { pthread_mutex_unlock(&spill_mu); return false; }
         s->used = 0; s->state = 1; s->idle = 0; spill_cur = (int)(s - spills);
     }
-    *at = s->used; s->used += size; *buf = s->buf; *cpu = (uint8_t *)s->buf.contents + *at;
+    *at = s->used; s->used += size; *buf = s->buf; *cpu = ((uint8_t *)rn_contents(s->buf)) + *at;
     pthread_mutex_unlock(&spill_mu);
     return true;
 }
@@ -143,7 +143,7 @@ static uint64_t ring_alloc_shared(uint32_t size, uint8_t **cpu, id<MTLBuffer> __
         }
         if (__atomic_compare_exchange_n(&ring_head, &h, n, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { at = (n - size) % RING_SIZE; break; }
     }
-    *cpu = (uint8_t *)ring.contents + at;
+    *cpu = ((uint8_t *)rn_contents(ring)) + at;
     *buf = ring;
     return at;
 }
@@ -346,7 +346,7 @@ static void *big_set_locked(const RnShaderInfo *si, uint32_t s, RnSet *set, uint
         }
         e->version = set->version;
         uint64_t t0 = rn_now();
-        encode_set(RN_OBJ(id<MTLBuffer>, e->buf).contents, e->size, si, s, set);
+        encode_set(rn_contents(RN_OBJ(id<MTLBuffer>, e->buf)), e->size, si, s, set);
         rn_big_ns += rn_now() - t0; rn_big_n++; rn_big_bytes += e->size;
     }
     e->used = ++big_clock;
@@ -837,7 +837,7 @@ void rn_ind_guard(RnCmd *cmd) {
     if (cnt_stats) {
         static _Atomic uint64_t last; uint64_t now = rn_now(), was = last;
         if (now - was > 3000000000ull && atomic_compare_exchange_strong(&last, &was, now)) {
-            const uint32_t *c = cnt_stats.contents;
+            const uint32_t *c = rn_contents(cnt_stats);
             static uint32_t p0, p7;
             RN_LOG("indirect count draws: %u records let through (%u triangles) since the last line; so far %u refused, %u counts over their maximum; largest: count %u, %u indices, %u instances, first instance %u; %u calls live\n",
                    c[0] - p0, c[7] - p7, c[1], c[6], c[2], c[3], c[4], c[5], cnt_n);
@@ -847,7 +847,7 @@ void rn_ind_guard(RnCmd *cmd) {
         }
     }
     if (!ind_stats) return;
-    static _Atomic uint32_t told; const uint32_t *st = ind_stats.contents; uint32_t bad = st[0], was = told;
+    static _Atomic uint32_t told; const uint32_t *st = rn_contents(ind_stats); uint32_t bad = st[0], was = told;
     if (bad != was && atomic_compare_exchange_strong(&told, &was, bad)) {
         static _Atomic int lines;
         if (lines++ < 40) RN_LOG("indirect draw guard: %u records zeroed so far; the last (record %u): count %u instances %u first index %u base vertex %d first instance %u\n",
@@ -1242,7 +1242,7 @@ static void *icb_frame(uint64_t *ctr) {
         if (k != UINT64_MAX && !rn_frame_wait(MIN(k + 2, now), 1000)) {
             static int said; if (said++ < 20) RN_LOG("indirect count draws: indirect command buffer %u is still in use after a second\n", i + 1);
             got = NULL;
-        } else { icbs[i].frame = now; ((uint32_t *)icb_stats.contents)[8 + i] = 0; }
+        } else { icbs[i].frame = now; (((uint32_t *)rn_contents(icb_stats)))[8 + i] = 0; }
     }
     pthread_mutex_unlock(&ind_mu);
     *ctr = icb_stats.gpuAddress + 4 * (8 + i);
@@ -1376,7 +1376,7 @@ static void rec_scan(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pi
             if (getenv("RT_RN_REC_SCAN")[0] == '2') { rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE); return; }   // (the barrier alone)
             uint64_t slot = scan_next++ % SCANS;
             scans[slot].pipe = pipe; scans[slot].buf = b; scans[slot].frame = ind_frame;
-            ((uint32_t *)scan_out.contents)[slot] = 0;
+            (((uint32_t *)rn_contents(scan_out)))[slot] = 0;
             uint32_t n = (uint32_t)(b->size / 20); uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
             rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
             [e setComputePipelineState:scan_pso];
@@ -1432,7 +1432,7 @@ static void in_snap(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pip
         char line[2048]; int at = 0; bool news = false;
         for (uint32_t k = 0; k < INS_SLOTS; k++) {
             if (!sz[k]) continue;
-            const uint32_t *w = ins[k].back.contents; uint64_t nw = sz[k] / 4, junk = 0, first_junk = UINT64_MAX;
+            const uint32_t *w = rn_contents(ins[k].back); uint64_t nw = sz[k] / 4, junk = 0, first_junk = UINT64_MAX;
             for (uint64_t i = 0; i < nw; i++) { uint32_t h = w[i] >> 16; if (h == 0xAAAA || h == 0xB6DB || h == 0xAAAB) { if (!junk++) first_junk = i; } }
             uint32_t nb = (uint32_t)((sz[k] + 4095) / 4096), changed = 0;
             for (uint32_t bi = 0; bi < nb; bi++) {
@@ -1491,7 +1491,7 @@ static void geo_scan(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pi
             uint64_t slot = geo_next % GEO_SCANS;
             if (geo_next - geo_done >= GEO_SCANS) return;
             geo[slot].pipe = pipe; geo[slot].frame = ind_frame; geo[slot].round = geo_round; geo[slot].buf = bi;
-            ((uint32_t *)geo_out.contents)[slot] = 0;
+            (((uint32_t *)rn_contents(geo_out)))[slot] = 0;
             uint32_t n = (uint32_t)(RN_OBJ(id<MTLBuffer>, b->mtl).length / 4); uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
             rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
             [e setComputePipelineState:geo_pso];
@@ -1509,7 +1509,7 @@ static void geo_report(void) {
     while (geo_done < geo_next) {
         uint64_t slot = geo_done % GEO_SCANS;
         if (geo[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)geo_out.contents)[slot]; int bi = geo[slot].buf;
+        uint32_t v = (((const uint32_t *)rn_contents(geo_out)))[slot]; int bi = geo[slot].buf;
         if (geo[slot].round != last_round) { last_round = geo[slot].round; lastpipe[1] = lastpipe[2] = "(start of round)"; }
         if (v > last[bi] && said < 60) { said++;
             RN_LOG("geometry scan: buffer %d went from %u to %u 0xAAAA words (round %llu): between %s and %s\n", bi, last[bi], v, (unsigned long long)geo[slot].round,
@@ -1549,7 +1549,7 @@ static void word_watch_report(void) {
     while (ww_done < ww_next) {
         uint64_t slot = ww_done % WW_SLOTS;
         if (ww[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)ww_out.contents)[slot];
+        uint32_t v = (((const uint32_t *)rn_contents(ww_out)))[slot];
         if ((!started || v != last) && said < 80) { said++;
             RN_LOG("word watch: t=%.1f frame %llu: 0x%08x -> 0x%08x between %s and %s\n", rn_now() / 1e9, (unsigned long long)ww[slot].frame, last, v, lastpipe, ww[slot].pipe ? ww[slot].pipe : "-"); }
         started = true; last = v; lastpipe = ww[slot].pipe ? ww[slot].pipe : "-"; ww_done++;
@@ -1581,7 +1581,7 @@ static void table_watch(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char 
     double t = now / 1e9;
     rn_cb_done(cmd->mtl, ^(double start, double end, NSError *error) {
         static int said; static bool have_prev;
-        const uint8_t *now_b = tw_back[cur].contents, *prev_b = tw_back[cur ^ 1].contents;
+        const uint8_t *now_b = rn_contents(tw_back[cur]), *prev_b = rn_contents(tw_back[cur ^ 1]);
         uint32_t bad = 0, newbad = 0;
         for (uint32_t i = 0; i < (256u << 10) / 80; i++) {
             uint32_t m7 = *(const uint32_t *)(now_b + 80ull * i + 28), p7 = *(const uint32_t *)(prev_b + 80ull * i + 28);
@@ -1631,7 +1631,7 @@ static void or_hunt(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *pip
     uint64_t slot = oh_next % OH_SLOTS; oh_next++;
     oh[slot].pipe = pipe; oh[slot].frame = ind_frame; oh[slot].t = rn_now() / 1e9;
     pthread_mutex_unlock(&oh_mu);
-    ((uint32_t *)oh_out.contents)[slot] = 0;
+    (((uint32_t *)rn_contents(oh_out)))[slot] = 0;
     uint32_t n = (256u << 10) / 4; uint8_t *cpu; uint64_t na = rn_ring_gpu(16, &cpu); memcpy(cpu, &n, 4);
     rn_enc_barrier((__bridge void *)e, RN_ENC_COMPUTE);
     [e setComputePipelineState:oh_pso];
@@ -1647,7 +1647,7 @@ static void or_hunt_report(void) {
     while (oh_done < oh_next) {
         uint64_t slot = oh_done % OH_SLOTS;
         if (oh[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)oh_out.contents)[slot];
+        uint32_t v = (((const uint32_t *)rn_contents(oh_out)))[slot];
         if (v != last && said < 400) { said++;
             RN_LOG("or hunt: t=%.2f mesh table checksum %08x -> %08x between %s (frame %llu) and %s (frame %llu)\n", oh[slot].t, last, v, lastpipe, (unsigned long long)lastframe,
                    oh[slot].pipe ? oh[slot].pipe : "-", (unsigned long long)oh[slot].frame); }
@@ -1662,7 +1662,7 @@ static void rec_scan_report(void) {
     for (; done < upto && said < 30; done++) {
         uint64_t slot = done % SCANS;
         if (scans[slot].frame + 4 > ind_frame) break;
-        uint32_t v = ((const uint32_t *)scan_out.contents)[slot];
+        uint32_t v = (((const uint32_t *)rn_contents(scan_out)))[slot];
         int bi = 0; while (bi < 16 && bufs[bi] && bufs[bi] != scans[slot].buf) bi++;
         if (bi == 16) continue;
         if (!bufs[bi]) { bufs[bi] = scans[slot].buf; last[bi] = v; lastpipe[bi] = scans[slot].pipe; continue; }
@@ -1730,7 +1730,7 @@ static bool icb_encode(RnCmd *cmd, Draw *d, uint64_t rec, uint64_t cnt, uint32_t
     icb_slots += max;
     static _Atomic uint64_t last; uint64_t now = rn_now(), was = last;
     if (now - was > 3000000000ull && atomic_compare_exchange_strong(&last, &was, now)) {
-        const uint32_t *c = icb_stats.contents;
+        const uint32_t *c = rn_contents(icb_stats);
         static uint32_t p0, p1; static uint64_t ps, pf;
         uint64_t sl = icb_slots, fr = ind_frame, frames = fr > pf ? fr - pf : 1;
         RN_LOG("indirect count draws: t=%.1f a frame: %u calls, %u records run of %llu slots; so far %u records refused, %u counts over their maximum, %u calls with no commands left\n",
@@ -1892,7 +1892,7 @@ static void list_check(id<MTL4ComputeCommandEncoder> e, RnCmd *cmd, const char *
     if (ind && ind->mtl) [e copyFromBuffer:RN_OBJ(id<MTLBuffer>, ind->mtl) sourceOffset:ind->offset + ind_off toBuffer:lc_out destinationOffset:i * LC_SIZE + 0x140 size:12];
 }
 static void list_check_line(uint64_t j) {
-    uint64_t i = j % LC_SLOTS; const uint32_t *w = (const uint32_t *)((const uint8_t *)lc_out.contents + i * LC_SIZE);
+    uint64_t i = j % LC_SLOTS; const uint32_t *w = (const uint32_t *)(((const uint8_t *)rn_contents(lc_out)) + i * LC_SIZE);
     char s[1400]; int k = 0;
     for (int g = 0; g < 4; g++) { k += snprintf(s + k, sizeof s - k, " |"); for (int q = 0; q < 10; q++) k += snprintf(s + k, sizeof s - k, " %u+%u", w[g * 10 + q], w[40 + g * 10 + q]); }
     RN_LOG("list check: #%llu frame %llu cmd %p %.9s push %llx %x groups %u %u %u%s:%s\n", (unsigned long long)j, (unsigned long long)lc[i].frame, lc[i].cmd, lc[i].pipe, (unsigned long long)lc[i].push, lc[i].push2,
@@ -1903,7 +1903,7 @@ static void list_check_report(void) {
     pthread_mutex_lock(&lc_mu);
     while (lc_done < lc_next) {
         uint64_t i = lc_done % LC_SLOTS; if (lc[i].frame + 4 > ind_frame) break;
-        const uint32_t *w = (const uint32_t *)((const uint8_t *)lc_out.contents + i * LC_SIZE);
+        const uint32_t *w = (const uint32_t *)(((const uint8_t *)rn_contents(lc_out)) + i * LC_SIZE);
         bool bad = false;
         for (int q = 0; q < 40; q++) { if (w[q] + (uint64_t)w[40 + q] > 196608) bad = true; if (q % 10 < 9 && w[q] + (uint64_t)w[40 + q] > w[q + 1] && w[40 + q]) bad = true; }
         if (lc_done > 6000 && shown < 24) { shown++; list_check_line(lc_done); }   // (what a good frame looks like)
@@ -2063,7 +2063,7 @@ static void target_census(RnCmd *cmd, RnVkState *vk, const char *kind, uint32_t 
         if (m.storageMode != MTLStorageModeShared) { RN_LOG("  vb%d: not shared\n", b); continue; }
         uint64_t o = vb->offset + vk->vb_offset[b];
         if (o + 96 > m.length) continue;
-        char line[1024]; const uint32_t *w = (const uint32_t *)((const uint8_t *)m.contents + o); int at = 0;
+        char line[1024]; const uint32_t *w = (const uint32_t *)(((const uint8_t *)rn_contents(m)) + o); int at = 0;
         for (int i = 0; i < 24; i++) at += snprintf(line + at, sizeof line - at, "%s%08x", i % 8 ? " " : " | ", w[i]);
         RN_LOG("  vb%d at +%llu:%s\n", b, (unsigned long long)vk->vb_offset[b], line);
     }

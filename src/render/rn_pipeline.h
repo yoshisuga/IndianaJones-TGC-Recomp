@@ -29,10 +29,12 @@ typedef struct RnShaderInfo {
     bool raw_writes;                // it stores through raw addresses: to nothing its sets show (manifest line X)
     uint32_t wg[3];
     int rt_index;                   // a ray tracing module: its index in rt.metal's RtSets + 1 (0: not one)
+    bool rt_raygen;                 // a ray generation shader (rn_rt.m builds the trace kernel once for each)
     bool minmax;                    // it can reduce its minimum / maximum samplers itself (manifest line M, rn_minmax)
 } RnShaderInfo;
 int rn_rt_modules(void);            // how many ray tracing modules the library has
 void *rn_library_function(const char *name);   // retained id<MTLFunction>, NULL if absent
+void *rn_library_function_int(const char *name, uint32_t index, int value);   // with an int function constant set
 RnShaderInfo *rn_shader_info(uint64_t hash);
 bool rn_minmax_emulated(void);       // this GPU's samplers ignore the reduction mode: the shaders reduce (rn_minmax)
 void *rn_shader_function(uint64_t hash);   // retained id<MTLFunction>

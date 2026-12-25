@@ -162,7 +162,7 @@ static void stage_note(id<MTLBuffer> s, uint64_t off, uint64_t size, uint64_t ds
           (unsigned long long)by_mode[0], (unsigned long long)by_mode[1], (unsigned long long)by_mode[2], (unsigned long long)by_mode[3], (unsigned long long)skipped_big); }
     if (s.storageMode != MTLStorageModeShared || size > (1u << 20) || stage_ck_bytes > (16u << 20)) return;
     if (nstage_ck == stage_ck_cap) { stage_ck_cap = stage_ck_cap ? stage_ck_cap * 2 : 256; stage_ck = realloc(stage_ck, stage_ck_cap * sizeof *stage_ck); }
-    const uint8_t *p = (const uint8_t *)s.contents + off;
+    const uint8_t *p = ((const uint8_t *)rn_contents(s)) + off;
     stage_ck[nstage_ck++] = (StageCk){p, size, fnv(p, size), dst_gpu}; stage_ck_bytes += size;
 }
 static void stage_watch(void *cb) {
@@ -193,7 +193,7 @@ static void copy_buffer(id<MTLBlitCommandEncoder> blit, RnRanges *ranges, uint64
     wait_for_ranges(blit, ranges, (RnRange){from, from + size}, (RnRange){to, to + size});
     [blit copyFromBuffer:s sourceOffset:sb + so toBuffer:d destinationOffset:db + dof size:size];
     stage_note(s, sb + so, size, to);
-    { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? (const uint8_t *)s.contents + sb + so : NULL, size, (__bridge void *)d, db + dof, s.storageMode == MTLStorageModeShared ? "a transfer copy" : "a transfer copy (GPU source)"); }
+    { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? ((const uint8_t *)rn_contents(s)) + sb + so : NULL, size, (__bridge void *)d, db + dof, s.storageMode == MTLStorageModeShared ? "a transfer copy" : "a transfer copy (GPU source)"); }
     if (((RnBuffer *)PTR(dst))->sparse) sparse_write((__bridge void *)d, db + dof, size);
 }
 

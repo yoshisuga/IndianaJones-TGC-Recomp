@@ -2,6 +2,7 @@
 #include <stdatomic.h>
 #import <Metal/Metal.h>
 #include <pthread.h>
+#include <mach/mach.h>
 #include "rn.h"
 #include "rn_objects.h"
 #include "rn_pipeline.h"
@@ -34,6 +35,7 @@ typedef void (^Done)(double, double, NSError *);
     uint64_t serial;
     double created; char kinds[16]; int nkinds;   // RT_RN_TIMELINE (rn_debug.m)
     bool used;                      // something was encoded into it
+    _Atomic bool ended;             // its completion was handled (the present queue's: present_sweep)
     bool finished; NSMutableArray *after;   // (cb_commit: empty command buffers that complete when this one does)
 }
 @end
@@ -161,6 +163,49 @@ bool rn_encode_only(void) {
     }
     return v;
 }
+// (debugging, RT_RN_MEM_WATCH=1) jumps of the process's memory by 100 MB or more, at the command buffer that ended then
+static void mem_watch(uint64_t serial, NSString *kinds) {
+    static int on = -1; if (on < 0) on = getenv("RT_RN_MEM_WATCH") != NULL;
+    if (!on) return;
+    static _Atomic int64_t was;
+    task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return;
+    int64_t now = (int64_t)(v.phys_footprint >> 20), before = was;
+    if (llabs(now - before) < 100 || !atomic_compare_exchange_strong(&was, &before, now)) return;
+    RN_LOG("memory watch: %lld MB -> %lld MB (Metal's %.0f) as command buffer %llu ended (%s)\n", (long long)before, (long long)now,
+           dev().currentAllocatedSize / 1048576.0, (unsigned long long)serial, kinds.UTF8String);
+}
+// The present queue's command buffers, until they complete. After a GPU error (another program's is enough: ours are
+// "discarded, innocent victim") Metal goes on running that queue and no longer calls its feedback handlers: each frame
+// then lost its command allocator, and, counted as running for good, held back every deferred release. So the queue also
+// signals an event after each one, and one whose event came without its feedback is
+// completed here, a few frames later. (debugging) RT_RN_LOSE_FEEDBACK=N: the feedback after the Nth is ignored
+typedef struct { void *w; uint64_t at; } PresentWait;
+static PresentWait pwait[256]; static uint32_t npwait; static uint64_t pwait_at; static id<MTLSharedEvent> pwait_done;
+static pthread_mutex_t pwait_mu = PTHREAD_MUTEX_INITIALIZER;
+static void present_sweep(RnCB4 *w) {   // w was committed on the present queue
+    enum { LATE = 8 };
+    RnCB4 *late[256]; uint32_t n = 0;
+    pthread_mutex_lock(&pwait_mu);
+    if (!pwait_done) pwait_done = [dev() newSharedEvent];
+    [q4p signalEvent:pwait_done value:++pwait_at];
+    uint64_t ran = pwait_done.signaledValue; uint32_t k = 0;
+    for (uint32_t i = 0; i < npwait; i++) {
+        RnCB4 *p = (__bridge RnCB4 *)pwait[i].w;
+        if (p->ended) { CFRelease(pwait[i].w); continue; }
+        if (pwait[i].at + LATE <= ran) { late[n++] = (__bridge_transfer RnCB4 *)pwait[i].w; continue; }
+        pwait[k++] = pwait[i];
+    }
+    npwait = k;
+    if (npwait < 256) pwait[npwait++] = (PresentWait){RN_RETAIN(w), pwait_at};
+    pthread_mutex_unlock(&pwait_mu);
+    for (uint32_t i = 0; i < n; i++) {
+        if (atomic_exchange(&late[i]->ended, true)) continue;
+        static _Atomic int said; if (!said++) RN_LOG("present queue: Metal no longer reports its command buffers' completion (a GPU error); going by its event\n");
+        for (Done h in late[i]->done) h(0, 0, nil);
+        recycle(late[i]);
+    }
+}
 static void cb_commit(void *cb, bool present);
 void rn_cb_commit(void *cb) { cb_commit(cb, false); }
 void rn_cb_commit_present(void *cb) { cb_commit(cb, true); }   // on the present queue
@@ -204,9 +249,15 @@ static void cb_commit(void *cb, bool present) {
     extern double CACurrentMediaTime(void); double committed = CACurrentMediaTime(); int tag = rn_commit_tag;
     uint64_t serial = w->serial; double created = w->created; NSString *kinds = @(w->kinds);
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        if (present) {
+            static int lose = -1; if (lose < 0) lose = getenv("RT_RN_LOSE_FEEDBACK") ? atoi(getenv("RT_RN_LOSE_FEEDBACK")) : 0;
+            static _Atomic int seen; if (lose && ++seen > lose) return;
+            if (atomic_exchange(&w->ended, true)) return;
+        }
         if (!present) rn_gap_add(committed, fb.GPUStartTime, fb.GPUEndTime, tag);
         rn_timeline_add(serial, created, committed, fb.GPUStartTime, fb.GPUEndTime, kinds, present ? 2 : tag);
         rn_trace_cb(serial, created, committed, fb.GPUStartTime, fb.GPUEndTime, kinds.UTF8String, present ? 2 : tag);
+        mem_watch(serial, kinds);
         for (Done h in hs) h(fb.GPUStartTime, fb.GPUEndTime, fb.error);
         if (!present) {   // the GPU-busy clock over every command buffer: the part of [start, end] not covered yet
             extern _Atomic uint64_t rn_gpu_all_ns;
@@ -234,6 +285,7 @@ static void cb_commit(void *cb, bool present) {
         rn_call_ns[k] += dt; rn_call_n[k]++;
         uint64_t mx = rn_call_max[k]; while (dt > mx && !atomic_compare_exchange_weak(&rn_call_max[k], &mx, dt)) {}
     }
+    if (present) { static int off = -1; if (off < 0) off = getenv("RT_RN_NO_SWEEP") != NULL; if (!off) present_sweep(w); }
 }
 void rn_cb_drop(void *cb) {
     if (!cb) return;
@@ -382,12 +434,34 @@ void rn_render_after_queue_overlap(void *enc) {
 typedef struct { void *obj; uint64_t t, cb; bool resident; } Deferred;   // cb: every command buffer before this one has to be gone
 static Deferred *dq; static uint32_t dq_head, dq_n, dq_cap;   // a ring that grows: never released early (a level's
 static pthread_mutex_t dq_mu = PTHREAD_MUTEX_INITIALIZER;     // streaming retires thousands of structures a second)
+// (debugging, RT_RN_DEFER_CHECK=1) what is still alive ten seconds after the queue let go of it, by kind and size
+static void defer_check(void *obj) {   // (dq_mu held)
+    static int on = -1; if (on < 0) on = getenv("RT_RN_DEFER_CHECK") != NULL;
+    if (!on) return;
+    enum { N = 65536 };
+    static struct { const char *cls; uint64_t kb, n, alive; long rc; } k[512]; static int nk; static uint64_t last;
+    static struct { __weak id o; uint64_t t; int k; } *w; static uint32_t head, n;
+    if (!w) w = (typeof(w))calloc(N, sizeof *w);
+    @autoreleasepool {
+        id o = (__bridge id)obj; uint64_t now = rn_now();
+        uint64_t kb = [o respondsToSelector:@selector(allocatedSize)] ? ((id<MTLAllocation>)o).allocatedSize >> 10 : 0; const char *cls = object_getClassName(o);
+        int i = 0; while (i < nk && (k[i].cls != cls || k[i].kb != kb)) i++;
+        if (i == nk && nk < 512) { nk++; k[i].cls = cls; k[i].kb = kb; }
+        if (i < nk && n < N) { uint32_t at = (head + n++) % N; w[at].o = o; w[at].t = now; w[at].k = i; }
+        while (n && now - w[head].t > 10000000000ull) {
+            id x = w[head].o; k[w[head].k].n++; if (x) { k[w[head].k].alive++; k[w[head].k].rc = CFGetRetainCount((__bridge void *)x) - 1; }
+            w[head].o = nil; head = (head + 1) % N; n--;
+        }
+        if (now - last > 10000000000ull) { last = now; for (int j = 0; j < nk; j++) if (k[j].alive) RN_LOG("defer check: %s %llu KB: %llu let go, %llu of them alive after 10 s (%ld refs)\n", k[j].cls, k[j].kb, k[j].n, k[j].alive, k[j].rc); }
+    }
+}
 static void defer(void *obj, bool resident) {
     if (!obj) return;
     uint64_t now = rn_now(), next, oldest = live_oldest(&next);
     pthread_mutex_lock(&dq_mu);
     while (dq_n && now - dq[dq_head].t > 2000000000ull && dq[dq_head].cb <= oldest) {
         if (dq[dq_head].resident) rn_resident(dq[dq_head].obj, false);
+        defer_check(dq[dq_head].obj);
         CFRelease(dq[dq_head].obj); dq_head = (dq_head + 1) % dq_cap; dq_n--;
     }
     if (dq_n == dq_cap) {

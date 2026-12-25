@@ -80,7 +80,7 @@ static MTLTextureDescriptor *desc_of(const VkImageCreateInfo *ci, MTLPixelFormat
     return d;
 }
 // vkCreateImage(device, VkImageCreateInfo*, alloc, *image)
-void I_vulkan_1_dll_vkCreateImage(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateImage) {
     const VkImageCreateInfo *ci = PTR(A1);
     MTLPixelFormat pf = (MTLPixelFormat)rn_mtl_format(ci->format);
     if (!pf) { RN_LOG("vkCreateImage: format %d has no Metal equivalent\n", ci->format); RET(VK_ERROR_FORMAT_NOT_SUPPORTED); return; }
@@ -97,26 +97,31 @@ void I_vulkan_1_dll_vkCreateImage(CPU *c) {
     RET(VK_SUCCESS);
 }
 // vkDestroyImage(device, image, alloc)
-void I_vulkan_1_dll_vkDestroyImage(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkDestroyImage) {
     RnImage *im = PTR(A1);
     if (!im) return;
     { extern void rn_bind_log(const char *, void *, void *, uint64_t, uint64_t); if (im->mem) rn_bind_log("-img", im, im->mem, im->offset, im->size); }
     extern _Atomic int64_t rn_mem_placed_img, rn_mem_own_tex;
     if (im->tex) { if (im->mem) rn_mem_placed_img -= im->size; else if (!im->uncounted) rn_mem_own_tex -= im->size; }
     rn_defer_retire(im->tex); im->tex = NULL;   // command buffers don't keep it alive
+    if (im->blocks) {   // its texture of blocks (block_texture): on the image's own memory, it kept the whole heap alive
+        rn_defer_retire(im->blocks); im->blocks = NULL;
+        if (im->staging) { rn_defer_retire(im->staging); im->staging = NULL; }
+        pthread_mutex_destroy(&im->block_mu);
+    }
     RN_RELEASE(im->desc);
     free(im);
 }
 // vkGetImageMemoryRequirements(device, image, VkMemoryRequirements*): device-local only (textures live in heaps)
-void I_vulkan_1_dll_vkGetImageMemoryRequirements(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkGetImageMemoryRequirements) {
     RnImage *im = PTR(A1);
     VkMemoryRequirements *r = PTR(A2);
     r->size = im->size; r->alignment = im->align; r->memoryTypeBits = 1u << RN_MEM_PRIVATE;
 }
 // vkBindImageMemory(device, image, memory, offset)
-void I_vulkan_1_dll_vkBindImageMemory(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkBindImageMemory) {
     RnImage *im = PTR(A1); RnMemory *m = PTR(A2); VkDeviceSize off = A3;
-    if (!m || !m->heap) { RN_LOG("vkBindImageMemory: memory type %u is not a heap\n", m ? m->type : 99); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
+    if (!m || !rn_mem_heap_of(m)) { RN_LOG("vkBindImageMemory: memory type %u is not a heap\n", m ? m->type : 99); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
     uint64_t t0_rn_cost_tex = rn_now();
     id<MTLTexture> t = [RN_OBJ(id<MTLHeap>, m->heap) newTextureWithDescriptor:RN_OBJ(MTLTextureDescriptor *, im->desc) offset:off];
     rn_cost(RN_COST_TEX, t0_rn_cost_tex);
@@ -310,7 +315,7 @@ void rn_block_flush(struct RnCmd *cmd, void *enc) {
     cmd->nblk = 0;
 }
 // vkCreateImageView(device, VkImageViewCreateInfo*, alloc, *view)
-void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateImageView) {
     const VkImageViewCreateInfo *ci = PTR(A1);
     RnImage *im = (RnImage *)(uintptr_t)ci->image;
     RnImageView *v = rn_pool_get(RN_POOL_VIEW, sizeof *v);
@@ -374,7 +379,7 @@ void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
 }
 // (a view's or sampler's resource id may be in argument buffers of command buffers recorded or in flight, which
 // don't keep it alive: released once those have run)
-void I_vulkan_1_dll_vkDestroyImageView(CPU *c) { RnImageView *v = PTR(A1); if (v) { v->magic = 0; rn_defer_release(v->tex); v->tex = NULL; rn_pool_put(RN_POOL_VIEW, v, sizeof *v); } }
+RN_POOLED(I_vulkan_1_dll_vkDestroyImageView) { RnImageView *v = PTR(A1); if (v) { v->magic = 0; rn_defer_release(v->tex); v->tex = NULL; rn_pool_put(RN_POOL_VIEW, v, sizeof *v); } }
 
 // ---------------- samplers ----------------
 static MTLSamplerAddressMode address(VkSamplerAddressMode m) {
@@ -387,7 +392,7 @@ static MTLSamplerAddressMode address(VkSamplerAddressMode m) {
     }
 }
 // vkCreateSampler(device, VkSamplerCreateInfo*, alloc, *sampler)
-void I_vulkan_1_dll_vkCreateSampler(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateSampler) {
     const VkSamplerCreateInfo *ci = PTR(A1);
     MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
     d.minFilter = ci->minFilter == VK_FILTER_LINEAR ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -425,7 +430,7 @@ void I_vulkan_1_dll_vkCreateSampler(CPU *c) {
     *(uint64_t *)PTR(A3) = RN_TOKEN(s);
     RET(VK_SUCCESS);
 }
-void I_vulkan_1_dll_vkDestroySampler(CPU *c) { RnSampler *s = PTR(A1); if (s) { rn_defer_release(s->mtl); s->mtl = NULL; rn_pool_put(RN_POOL_SAMPLER, s, sizeof *s); } }
+RN_POOLED(I_vulkan_1_dll_vkDestroySampler) { RnSampler *s = PTR(A1); if (s) { rn_defer_release(s->mtl); s->mtl = NULL; rn_pool_put(RN_POOL_SAMPLER, s, sizeof *s); } }
 
 // VkCompareOp -> MTLCompareFunction
 uint32_t rn_compare(VkCompareOp op) {

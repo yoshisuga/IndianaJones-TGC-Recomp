@@ -150,7 +150,16 @@ static void rt_trace(thread RtIn& in, RtFnTab fns, acceleration_structure<instan
 }
 """
 
-KERNEL = """// one kernel for every raygen: the raygen record's group (in GPU memory: the CPU can't read it) picks the module
+KERNEL = """// The raygen record's group (in GPU memory: the CPU can't read it) picks the module. A pipeline is built for one raygen
+// (rt_raygen, its module index; -1 or none: all of them in one). The driver reserves a kernel's worst case of private
+// memory for every thread the GPU can hold: 2.9 GB for all in one on a 30-core M3 Max, 0.9 GB for one. rt_which tells
+// the renderer which raygen a record holds; a pipeline that meets another raygen's record does nothing.
+constant int rt_raygen_c [[function_constant(65000)]];
+constant int rt_raygen = is_function_constant_defined(rt_raygen_c) ? rt_raygen_c : -1;
+kernel void rt_which(constant RtCtx& ctx [[buffer(1)]], device uint* out [[buffer(2)]]) {   // -> the group index + 1, 0: not a record
+    device const uint* h = reinterpret_cast<device const uint*>(ctx.raygen);
+    *out = h[0] == 0x52545049u && h[1] < ctx.ngroup ? h[1] + 1 : 0u;
+}
 kernel void rt_main(device const RtSets& sets [[buffer(0)]], constant RtCtx& ctx [[buffer(1)]],
                     device const int4* groups [[buffer(2)]], 
                     uint3 tid [[thread_position_in_grid]],
@@ -196,7 +205,7 @@ def generate(mods):
     cases = ['    case %d: rt_fn_%d(c, rec, sets); break;' % (k, k) for k, m in enumerate(mods) if m[1] != 'rgen']
     parts.append('__attribute__((noinline)) static void rt_dispatch(int m, thread RtVals& c, ulong rec, ulong sets) {\n    switch (m) {\n%s\n    default: break;\n    }\n}\n' % '\n'.join(cases))
     parts.append(TRACE)
-    rg = ['    case %d: m_%s::entry(in, RtFnTab()%s); break;' % (k, h, ''.join(', ' + a for a in call_args(h, k, params)))
+    rg = ['    case %d: if (rt_raygen < 0 || rt_raygen == %d) m_%s::entry(in, RtFnTab()%s); break;' % (k, k, h, ''.join(', ' + a for a in call_args(h, k, params)))
           for k, (h, stage, text, params, sets) in enumerate(mods) if stage == 'rgen']
     parts.append(KERNEL % {'cases': '\n'.join(rg)})
     return '\n'.join(parts)

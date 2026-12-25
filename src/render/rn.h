@@ -41,6 +41,15 @@ extern int rn_trace;   // RT_RN_TRACE=1: log every native call
 #ifdef __OBJC__
 #define RN_RETAIN(o) ((void *)CFBridgingRetain(o))
 #define RN_OBJ(T, p) ((__bridge T)(p))
+// A buffer's contents. Not b.contents: that is declared to return an inner pointer, so ARC retains and autoreleases the
+// buffer at every read, and most of the engine's threads have no autorelease pool that ever drains: each buffer read
+// there stayed for good (a table a TLAS build: 10 MB a second, 20 GB in an evening)
+#include <objc/message.h>
+// A native entry point whose autoreleased objects go when it returns. The engine's threads have no pool of their own that
+// drains, and ARC autoreleases more than it shows (a property that returns an object: texture.heap kept whole heaps of
+// 32 and 64 MB alive after the engine had freed them)
+#define RN_POOLED(name) static void name##_body(CPU *c); void name(CPU *c) { @autoreleasepool { name##_body(c); } } static void name##_body(CPU *c)
+static inline void *rn_contents(__unsafe_unretained id b) { return b ? ((void *(*)(__unsafe_unretained id, SEL))objc_msgSend)(b, @selector(contents)) : NULL; }
 #endif
 #define RN_RELEASE(p) do { if (p) { CFRelease(p); (p) = NULL; } } while (0)
 #define RN_TOKEN(p) ((uint64_t)(uintptr_t)(p))

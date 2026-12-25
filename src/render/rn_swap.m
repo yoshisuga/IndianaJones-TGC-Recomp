@@ -51,7 +51,7 @@ static RnImage *swap_image(uint32_t w, uint32_t h, VkFormat format) {
 }
 
 // vkCreateSwapchainKHR(device, VkSwapchainCreateInfoKHR*, alloc, *swapchain)
-void I_vulkan_1_dll_vkCreateSwapchainKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateSwapchainKHR) {
     const VkSwapchainCreateInfoKHR *ci = PTR(A1);
     RnSurface *surf = (RnSurface *)(uintptr_t)ci->surface;
     if (!surf || !surf->layer) { RET(VK_ERROR_SURFACE_LOST_KHR); return; }
@@ -97,7 +97,7 @@ void I_vulkan_1_dll_vkCreateSwapchainKHR(CPU *c) {
 }
 
 // vkGetSwapchainImagesKHR(device, swapchain, *count, images)
-void I_vulkan_1_dll_vkGetSwapchainImagesKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkGetSwapchainImagesKHR) {
     RnSwapchain *s = PTR(A1);
     uint32_t *count = PTR(A2);
     uint64_t *out = PTR(A3);

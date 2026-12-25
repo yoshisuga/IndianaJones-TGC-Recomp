@@ -164,7 +164,7 @@ static void write_one(RnSet *s, uint32_t slot, VkDescriptorType t, const VkWrite
     }
 }
 // vkUpdateDescriptorSets(device, writeCount, VkWriteDescriptorSet*, copyCount, VkCopyDescriptorSet*)
-void I_vulkan_1_dll_vkUpdateDescriptorSets(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkUpdateDescriptorSets) {
     const VkWriteDescriptorSet *ws = PTR(A2); const VkCopyDescriptorSet *cs = PTR(AN(4));
     for (uint32_t i = 0; i < (uint32_t)A1; i++) {
         const VkWriteDescriptorSet *w = &ws[i];

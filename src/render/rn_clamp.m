@@ -88,7 +88,7 @@ static id<MTLComputePipelineState> pso_of(int which) {   // 0 the check, 1 the c
         RN_LOG("indirect dispatch clamp: %s\n", pso[0] ? (getenv("RT_RN_CLAMP_EACH") ? "on, each by itself" : "on, in groups") : e.localizedDescription.UTF8String);
         if (pso[1] && getenv("RT_RN_CLAMP_CHECK")) {
             differ = [d newBufferWithLength:16 options:MTLResourceStorageModeShared];
-            memset(differ.contents, 0, 16);
+            memset(rn_contents(differ), 0, 16);
             rn_resident((__bridge void *)differ, true);
             rn_resident_commit();
             RN_LOG("indirect dispatch clamp: comparing each grouped count (RT_RN_CLAMP_CHECK)\n");
@@ -182,7 +182,7 @@ static void report(void) {
     static uint64_t p[4];
     uint64_t v[4] = {n_group, n_alone, n_hit, n_checked};
     char cmp[64] = "";
-    if (differ) snprintf(cmp, sizeof cmp, "; %u counts differed so far", *(const uint32_t *)differ.contents);
+    if (differ) snprintf(cmp, sizeof cmp, "; %u counts differed so far", *((const uint32_t *)rn_contents(differ)));
     RN_LOG("indirect dispatch clamp: since the last line %llu groups, %llu checked alone, %llu served by a group, %llu counts checked%s\n",
            v[0] - p[0], v[1] - p[1], v[2] - p[2], v[3] - p[3], cmp);
     memcpy(p, v, sizeof p);

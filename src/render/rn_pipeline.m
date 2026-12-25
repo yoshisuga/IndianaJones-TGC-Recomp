@@ -60,7 +60,7 @@ static void manifest_line(RnShaderInfo *s, char k, const char *rest) {
     case 'X': s->raw_writes = true; break;
     case 'M': s->minmax = true; break;
     case 'W': sscanf(rest, "%d %d %d", &a, &b, &c2); s->wg[0] = a; s->wg[1] = b; s->wg[2] = c2; break;
-    case 'R': if (sscanf(rest, "%d", &a) == 1) { s->rt_index = a + 1; if (a + 1 > rt_modules) rt_modules = a + 1; } break;
+    case 'R': if (sscanf(rest, "%d", &a) == 1) { s->rt_index = a + 1; s->rt_raygen = strstr(rest, "rgen") != NULL; if (a + 1 > rt_modules) rt_modules = a + 1; } break;
     }
 }
 static void load(void) {
@@ -168,22 +168,43 @@ int rn_compile_shaders(void) {
         pthread_mutex_unlock(&src_mu);
         RN_LOG("shaders: %d functions ready\n", n);
     }
-    id<MTLFunction> main = rt_modules ? (__bridge_transfer id<MTLFunction>)rn_library_function("rt_main") : nil;
-    if (main) {
+    // (one pipeline for each raygen, as rn_rt.m's rt_kernels_start makes them)
+    for (uint32_t i = 0; rt_modules && i < ninfo; i++) {
+        if (!infos[i].rt_index || !infos[i].rt_raygen) continue;
+        id<MTLFunction> main = (__bridge_transfer id<MTLFunction>)rn_library_function_int("rt_main", 65000, (int)infos[i].rt_index - 1);
+        if (!main) { failed = 1; continue; }
         MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
         pd.computeFunction = main;
         uint64_t t0 = rn_now();
         NSError *e = nil;
         id<MTLComputePipelineState> pso = [main.device newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
                                                                                  reflection:nil error:&e];
-        if (pso) RN_LOG("shaders: ray tracing kernel compiled (%.1f s)\n", (rn_now() - t0) / 1e9);
-        else { RN_LOG("shaders: ray tracing kernel failed: %s\n", e.localizedDescription.UTF8String); failed = 1; }
+        if (pso) RN_LOG("shaders: ray tracing kernel %u compiled (%.1f s)\n", infos[i].rt_index - 1, (rn_now() - t0) / 1e9);
+        else { RN_LOG("shaders: ray tracing kernel %u failed: %s\n", infos[i].rt_index - 1, e.localizedDescription.UTF8String); failed = 1; }
     }
     return failed;
 }
 void *rn_library_function(const char *name) {
     load();
     id<MTLFunction> f = src_fn ? src_function(name) : library ? [library newFunctionWithName:@(name)] : nil;
+    return f ? (__bridge_retained void *)f : NULL;
+}
+// the function with its int function constant [[function_constant(index)]] set
+void *rn_library_function_int(const char *name, uint32_t index, int value) {
+    load();
+    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+    [v setConstantValue:&value type:MTLDataTypeInt atIndex:index];
+    id<MTLLibrary> l = library; NSString *q = @(name);
+    if (src_fn) {
+        pthread_mutex_lock(&src_mu);
+        while (src_pending) pthread_cond_wait(&src_cv, &src_mu);
+        NSArray *e = src_fn[q];
+        pthread_mutex_unlock(&src_mu);
+        l = e ? e[0] : nil; if (e) q = e[1];
+    }
+    NSError *err = nil;
+    id<MTLFunction> f = [l newFunctionWithName:q constantValues:v error:&err];
+    if (l && !f) RN_LOG("shaders: %s with constant %d: %s\n", name, value, err.localizedDescription.UTF8String);
     return f ? (__bridge_retained void *)f : NULL;
 }
 // ---------------- shaders the library does not have ----------------

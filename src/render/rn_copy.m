@@ -143,7 +143,7 @@ void rn_copy_buffer(uint64_t cmdh, uint64_t src, uint64_t dst, uint32_t count, u
               if (snap_buf) [b copyFromBuffer:(__bridge id<MTLBuffer>)snap_buf sourceOffset:snap_off toBuffer:d destinationOffset:dof size:r->size];
               else [b copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:dof size:r->size]; }
             rn_stage_note(cmd, (__bridge void *)s, so, r->size, d.gpuAddress + dof);
-            { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? (const uint8_t *)s.contents + so : NULL, r->size, db->mtl, dof, s.storageMode == MTLStorageModeShared ? "an engine copy" : "an engine copy (GPU source)"); }
+            { extern void rn_junk_scan(const void *, uint64_t, void *, uint64_t, const char *); rn_junk_scan(s.storageMode == MTLStorageModeShared ? ((const uint8_t *)rn_contents(s)) + so : NULL, r->size, db->mtl, dof, s.storageMode == MTLStorageModeShared ? "an engine copy" : "an engine copy (GPU source)"); }
         }
     }
 }
@@ -180,7 +180,7 @@ void *rn_stage_snap(RnCmd *cmd, void *buf, uint64_t off, uint64_t size, uint64_t
     head = at + sz;
     pthread_mutex_unlock(&mu);
     if (cmd->nsnap == cmd->csnap) { cmd->csnap = cmd->csnap ? cmd->csnap * 2 : 64; cmd->snap = realloc(cmd->snap, cmd->csnap * sizeof(SnapRec)); }
-    ((SnapRec *)cmd->snap)[cmd->nsnap++] = (SnapRec){(const uint8_t *)s.contents + off, (uint8_t *)snap.contents + at, size};
+    ((SnapRec *)cmd->snap)[cmd->nsnap++] = (SnapRec){((const uint8_t *)rn_contents(s)) + off, ((uint8_t *)rn_contents(snap)) + at, size};
     if (++n_snap % 200000 == 0 && said++ < 20) RN_LOG("upload snapshots: %llu copies read snapshots, %llu direct (large or not CPU-visible), %llu direct with the pool busy\n",
                                                      (unsigned long long)n_snap, (unsigned long long)n_direct, (unsigned long long)n_busy);
     *snap_off = at;
@@ -196,7 +196,7 @@ void rn_stage_note(RnCmd *cmd, void *buf, uint64_t off, uint64_t size, uint64_t 
     id<MTLBuffer> s = (__bridge id<MTLBuffer>)buf;
     if (s.storageMode != MTLStorageModeShared || size > (4u << 20)) return;
     if (cmd->nstage == cmd->cstage) { cmd->cstage = cmd->cstage ? cmd->cstage * 2 : 64; cmd->stage = realloc(cmd->stage, cmd->cstage * sizeof(StageRec)); }
-    ((StageRec *)cmd->stage)[cmd->nstage++] = (StageRec){(const uint8_t *)s.contents + off, size, dst};
+    ((StageRec *)cmd->stage)[cmd->nstage++] = (StageRec){((const uint8_t *)rn_contents(s)) + off, size, dst};
 }
 void rn_stage_reset(RnCmd *cmd) { cmd->nstage = 0; cmd->nsnap = 0; }
 void rn_stage_watch(RnCmd *cmd, void *cb) {

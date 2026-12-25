@@ -23,7 +23,8 @@
 #include <string.h>
 
 #define RT_MAGIC 0x52545049u   // 'RTPI': group handle word 0
-static void rt_kernel_start(void);
+typedef struct RnRtPipeline RnRtPipeline;
+static void rt_kernels_start(const RnRtPipeline *rp);
 
 // ---------------- buffer device addresses ----------------
 // A buffer's device address is its MTLBuffer's gpuAddress (+ the VkBuffer's offset in a shared allocation). Every
@@ -81,7 +82,7 @@ const void *rn_bda_peek(uint64_t a, uint64_t *left) {
     pthread_rwlock_rdlock(&bda_mu);
     for (uint32_t i = 0; i < nbda && !r; i++) if (a >= bda[i].base && a < bda[i].end) {
         id<MTLBuffer> __unsafe_unretained m = (__bridge id<MTLBuffer>)bda[i].mtl;
-        if (m.storageMode == MTLStorageModeShared) { r = (const uint8_t *)m.contents + (a - bda[i].base); *left = bda[i].end - a; }
+        if (m.storageMode == MTLStorageModeShared) { r = ((const uint8_t *)rn_contents(m)) + (a - bda[i].base); *left = bda[i].end - a; }
     }
     pthread_rwlock_unlock(&bda_mu);
     return r;
@@ -114,17 +115,17 @@ void I_vulkan_1_dll_vkDeferredOperationJoinKHR(CPU *c) { RET(VK_SUCCESS); }
 
 // ---------------- ray tracing pipelines ----------------
 typedef struct RnRtGroup { uint32_t type, general, closest, any, isect; } RnRtGroup;
-typedef struct RnRtPipeline {
+struct RnRtPipeline {
     uint32_t magic;
     uint32_t nstage, ngroup;
     RnShader **shader; uint32_t *stage;   // per stage: the module, VkShaderStageFlagBits
     RnRtGroup *group;
     uint32_t max_recursion;
     void *layout;
-} RnRtPipeline;
+};
 
 // vkCreateRayTracingPipelinesKHR(device, deferredOp, cache, count, infos, alloc, pipelines)
-void I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR) {
     { extern _Atomic int rn_capture_rt; rn_capture_rt = 1; }
     uint32_t n = (uint32_t)A3;
     const VkRayTracingPipelineCreateInfoKHR *ci = PTR(AN(4));
@@ -152,8 +153,8 @@ void I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR(CPU *c) {
             #undef SH
         }
         out[i] = RN_TOKEN(rp);
+        rt_kernels_start(rp);   // compiled meanwhile: ready by the first trace
     }
-    rt_kernel_start();   // compiled meanwhile: ready by the first trace
     RET(VK_SUCCESS);
 }
 // vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, firstGroup, groupCount, dataSize, pData): 32 bytes a handle
@@ -285,7 +286,7 @@ static void rt_cb_hook(void *cb, bool committed) {
     for (uint32_t i = 0; i < nctab;) {
         if (ctab[i].cb != cb) { i++; continue; }
         if (committed) {
-            uint8_t *p = RN_OBJ(id<MTLBuffer>, ctab[i].buf).contents; AsRef *r = (AsRef *)(p + 16); uint32_t n = 0;
+            uint8_t *p = rn_contents(RN_OBJ(id<MTLBuffer>, ctab[i].buf)); AsRef *r = (AsRef *)(p + 16); uint32_t n = 0;
             for (uint32_t h = 0; h < NSLOT; h++) for (RtSlot *s = slot_map[h]; s; s = s->next)
                 if (s->listed && n < ctab[i].cap) r[n++] = (AsRef){s->va, s->listed};
             qsort(r, n, sizeof *r, by_va);
@@ -330,7 +331,7 @@ static id<MTLBuffer> cb_table(void *cb, AsRef **own, uint32_t *nown) {
 }
 
 // vkCreateAccelerationStructureKHR(device, ci, alloc, *as)
-void I_vulkan_1_dll_vkCreateAccelerationStructureKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateAccelerationStructureKHR) {
     const VkAccelerationStructureCreateInfoKHR *ci = PTR(A1);
     RnBuffer *b = (RnBuffer *)(uintptr_t)ci->buffer;
     RnAccel *a = calloc(1, sizeof *a);
@@ -349,7 +350,7 @@ void I_vulkan_1_dll_vkCreateAccelerationStructureKHR(CPU *c) {
     *(uint64_t *)PTR(A3) = RN_TOKEN(a);
     RET(VK_SUCCESS);
 }
-void I_vulkan_1_dll_vkDestroyAccelerationStructureKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkDestroyAccelerationStructureKHR) {
     RnAccel *a = PTR(A1); if (!a) return;
     pthread_mutex_lock(&rt_mu);
     if (a->slot && !--a->slot->handles) slot_free(a->slot);
@@ -526,7 +527,7 @@ static uint64_t rt_shape(const VkAccelerationStructureBuildGeometryInfoKHR *bi, 
     return h;
 }
 // vkGetAccelerationStructureBuildSizesKHR(device, buildType, buildInfo, maxPrimitiveCounts, sizeInfo): Metal's own
-void I_vulkan_1_dll_vkGetAccelerationStructureBuildSizesKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkGetAccelerationStructureBuildSizesKHR) {
     const VkAccelerationStructureBuildGeometryInfoKHR *bi = PTR(A2);
     const uint32_t *counts = PTR(A3);
     VkAccelerationStructureBuildSizesInfoKHR *si = PTR(AN(4));
@@ -696,12 +697,12 @@ static bool compact_step(AsEnc e, void *cb) {
     }
     if (nm) {
         id<MTLBuffer> b = RN_OBJ(id<MTLBuffer>, bp);
-        memset(b.contents, 0, nm * 8);
+        memset(rn_contents(b), 0, nm * 8);
         for (uint32_t i = 0; i < nm; i++) {
             [e.e4 writeCompactedAccelerationStructureSize:m_as[i] toBuffer:MTL4BufferRangeMake(b.gpuAddress + 8 * i, 8)];
         }
         rn_cb_done(cb, ^(double t0, double t1, NSError *err) {
-            const uint64_t *v = RN_OBJ(id<MTLBuffer>, bp).contents;
+            const uint64_t *v = rn_contents(RN_OBJ(id<MTLBuffer>, bp));
             pthread_mutex_lock(&rt_mu);
             for (uint32_t i = 0; i < nm && !err; i++) {
                 if (ncres == ccres) { ccres = ccres ? ccres * 2 : 1024; cres = realloc(cres, ccres * sizeof *cres); }
@@ -920,7 +921,7 @@ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
     static uint64_t last;
     if (builds + refits - last >= 20000 || (!last && builds)) {
         last = builds + refits;
-        uint32_t *sv = inst_stat().contents;
+        uint32_t *sv = rn_contents(inst_stat());
         RN_LOG("rt: %llu builds (%llu TLAS), %llu refits; %u addresses hold a structure (%.1f MB, scratch %.1f MB, %llu regrown; %llu compacted, %.1f MB saved); instances since: %u resolved, %u of no structure\n",
                (unsigned long long)builds, (unsigned long long)tlas_builds, (unsigned long long)refits, nslot, as_bytes / 1048576.0, scratch_bytes / 1048576.0,
                (unsigned long long)regrown, (unsigned long long)compacted, compact_saved / 1048576.0, sv[0], sv[1]);
@@ -1060,37 +1061,74 @@ static id<MTLBuffer> group_table(RnRtPipeline *rp) {
     pthread_mutex_unlock(&mu);
     return b;
 }
-// The ray tracing kernel (rt.metal's rt_main: the raygens, the intersection loop, one shared copy of the hit / miss
-// shaders): a couple of seconds to compile, started when the engine creates its pipeline. nil until ready. (Visible
-// function tables page-fault when called from a ray query kernel, so everything is in the one kernel.)
-static void *rt_pso;   // id<MTLComputePipelineState>, retained once ready (published last)
-static void rt_kernel_start(void) {
+// The ray tracing kernels (rt.metal's rt_main: a raygen, the intersection loop, one shared copy of the hit / miss
+// shaders), one for each raygen module: compiled when the engine creates its pipeline (some seconds each the first time,
+// macOS keeps them), nil until ready. (Visible function tables page-fault when called from a ray query kernel, so
+// everything is in the kernel.) One kernel for all raygens would do, but the driver reserves a kernel's worst case of
+// private memory for every thread the GPU can hold: 2.9 GB for that one on a 30-core M3 Max, 0.9 GB for one of these.
+enum { RT_KERNELS = 256 };
+static void *rt_pso[RT_KERNELS];   // id<MTLComputePipelineState> by module index, retained once ready (published last)
+static void *rt_which_pso;         // rt.metal's rt_which
+static void rt_kernels_start(const RnRtPipeline *rp) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static bool started[RT_KERNELS];
+    if (!rn_rt_modules()) { RN_LOG("rt: no ray tracing modules in the shader library (make shaders)\n"); return; }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        id<MTLFunction> main = (__bridge_transfer id<MTLFunction>)rn_library_function("rt_main");
-        int nmod = rn_rt_modules();
-        if (!main || !nmod) { RN_LOG("rt: no rt_main in the shader library (make shaders)\n"); return; }
+        id<MTLFunction> f = (__bridge_transfer id<MTLFunction>)rn_library_function("rt_which");
+        NSError *e = nil;
+        id<MTLComputePipelineState> p = f ? [dev() newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (p) rt_which_pso = (void *)CFBridgingRetain(p);
+        else RN_LOG("rt: no rt_which: %s\n", f ? e.localizedDescription.UTF8String : "not in the shader library (make shaders)");
+    });
+    for (uint32_t i = 0; i < rp->nstage; i++) {
+        RnShaderInfo *si = rp->shader[i] ? rn_shader_info(rp->shader[i]->hash) : NULL;
+        if (!si || !si->rt_raygen || si->rt_index < 1 || si->rt_index > RT_KERNELS) continue;
+        int k = si->rt_index - 1;
+        pthread_mutex_lock(&mu); bool was = started[k]; started[k] = true; pthread_mutex_unlock(&mu);
+        if (was) continue;
+        id<MTLFunction> main = (__bridge_transfer id<MTLFunction>)rn_library_function_int("rt_main", 65000, k);
+        if (!main) continue;
         MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
         pd.computeFunction = main;
         uint64_t t0 = rn_now();
         [dev() newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
                                    completionHandler:^(id<MTLComputePipelineState> p, MTLComputePipelineReflection *r, NSError *e) {
-            if (!p) { RN_LOG("rt: ray tracing kernel failed: %s\n", e.localizedDescription.UTF8String); return; }
-            __atomic_store_n(&rt_pso, (void *)CFBridgingRetain(p), __ATOMIC_RELEASE);
-            RN_LOG("rt: ray tracing kernel ready in %.1f s (%d modules)\n", (rn_now() - t0) / 1e9, nmod);
+            if (!p) { RN_LOG("rt: ray tracing kernel %d failed: %s\n", k, e.localizedDescription.UTF8String); return; }
+            __atomic_store_n(&rt_pso[k], (void *)CFBridgingRetain(p), __ATOMIC_RELEASE);
+            RN_LOG("rt: ray tracing kernel %d ready in %.1f s\n", k, (rn_now() - t0) / 1e9);
         }];
-    });
+    }
 }
-static id<MTLComputePipelineState> rt_kernel(void) {
-    rt_kernel_start();
-    return (__bridge id<MTLComputePipelineState>)__atomic_load_n(&rt_pso, __ATOMIC_ACQUIRE);
+// Which raygen a trace runs is in the shader binding table, in GPU memory. rt_which reads it for the CPU ahead of every
+// trace: into this address's word, read when the next trace of the address is recorded. The first traces of an address
+// are left out (nothing is known yet), and a record that changes costs the traces until its word does (the kernel
+// checks the record itself: another raygen's does nothing).
+enum { RT_WORDS = 1024 };
+static id<MTLBuffer> which_buf;
+static int which_word(uint64_t addr) {   // the address's word, made if new
+    static uint64_t key[RT_WORDS]; static uint32_t n, next; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!which_buf) {
+        which_buf = [dev() newBufferWithLength:RT_WORDS * 4 options:MTLResourceStorageModeShared];
+        memset(rn_contents(which_buf), 0, RT_WORDS * 4);
+        rn_resident((__bridge void *)which_buf, true);
+    }
+    int at = -1;
+    for (uint32_t i = 0; i < n && at < 0; i++) if (key[i] == addr) at = (int)i;
+    if (at < 0) {
+        if (n < RT_WORDS) at = (int)n++; else { at = (int)next; next = (next + 1) % RT_WORDS; }   // (full: the oldest one's)
+        key[at] = addr; (((_Atomic uint32_t *)rn_contents(which_buf)))[at] = 0;
+        static int said; if (said++ < 60) RN_LOG("rt: raygen record %d at 0x%llx\n", at, (unsigned long long)addr);
+    }
+    pthread_mutex_unlock(&mu);
+    return at;
 }
-
 
 void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
     RnCmd *cmd = PTR(A0);
     if (cmd) rn_trail(cmd, "(trace rays)");
     if (rn_dry()) return;
+    { static int skip = -1; if (skip < 0) skip = getenv("RT_RN_NO_TRACE") != NULL; if (skip) return; }   // (debugging: what the rays cost)
     const VkStridedDeviceAddressRegionKHR *rg_ = PTR(A1), *ms_ = PTR(A2), *ht_ = PTR(A3);
     // (the table may be a sparse buffer whose address is one of ours: rn_addr_real)
     VkStridedDeviceAddressRegionKHR rgv = {0}, msv = {0}, htv = {0}, *rg = rg_ ? &rgv : NULL, *ms = ms_ ? &msv : NULL, *ht = ht_ ? &htv : NULL;
@@ -1115,10 +1153,9 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         }
     }
     pthread_mutex_unlock(&rt_mu);
-    id<MTLComputePipelineState> pso = rt_kernel();
     int nmod = rn_rt_modules();
-    if (!ready || !pso || !nmod) {
-        static int said; if (said++ < 5) RN_LOG("rt: trace skipped: %s\n", !ready ? "a bound acceleration structure holds no build yet" : "the ray tracing kernel is not ready");
+    if (!ready || !rt_which_pso || !nmod) {
+        static int said; if (said++ < 5) RN_LOG("rt: trace skipped: %s\n", !ready ? "a bound acceleration structure holds no build yet" : "no ray tracing kernels");
         return;
     }
     @autoreleasepool {
@@ -1133,6 +1170,21 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         } else { rn_count_site(7); rn_enc_barrier(cmd->enc, RN_ENC_COMPUTE); rn_order_structures(cmd, 1u << RN_COMP); rn_enc_after_queue(cmd->enc); }
         cmd->comp_dirty = true;   // (the engine's next barrier is encoded: rn_cmd_barrier)
         id<MTLComputeCommandEncoder> e = RN_OBJ(id<MTLComputeCommandEncoder>, cmd->enc);
+        RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup};
+        int word = which_word(rg->deviceAddress);
+        [e setComputePipelineState:(__bridge id<MTLComputePipelineState>)rt_which_pso];
+        rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);
+        rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, which_buf, 4 * word, 2);
+        rn_resident_commit();
+        [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        uint32_t group = (((_Atomic uint32_t *)rn_contents(which_buf)))[word];
+        int raygen = group && group <= rp->ngroup && rp->group[group - 1].general < rp->nstage ? module_index(rp->shader[rp->group[group - 1].general]) : -1;
+        id<MTLComputePipelineState> pso = raygen >= 0 && raygen < RT_KERNELS ? (__bridge id<MTLComputePipelineState>)__atomic_load_n(&rt_pso[raygen], __ATOMIC_ACQUIRE) : nil;
+        if (!pso) {
+            static _Atomic int said; if (said++ < 40) RN_LOG("rt: trace left out: %s (%ux%ux%u, record %d)\n", raygen < 0 ? "its raygen is not known yet" : "its kernel is not ready", w, h, d, word);
+            return;
+        }
+        { static _Atomic uint32_t seen[RT_KERNELS]; if (!seen[raygen]++) RN_LOG("rt: raygen %d traced, %ux%ux%u\n", raygen, w, h, d); }
         // each of the pipeline's modules gets the bound sets in its own layout (a module shared by stages: once)
         uint8_t *cpu; uint64_t table = rn_ring_gpu((uint32_t)nmod * 64, &cpu);
         memset(cpu, 0, (size_t)nmod * 64);
@@ -1147,7 +1199,6 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         }
         free(done);
         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
-        RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup};
         [e setComputePipelineState:pso];
         rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, ring, table - ring.gpuAddress, 0);
         rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);

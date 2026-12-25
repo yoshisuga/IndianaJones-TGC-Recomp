@@ -6,9 +6,10 @@ typedef struct RnMemory {
     VkDeviceSize size;
     uint32_t type;
     void *buffer;   // shared types: id<MTLBuffer>
-    void *heap;     // RN_MEM_PRIVATE: id<MTLHeap> (placement)
+    void *heap;     // RN_MEM_PRIVATE: id<MTLHeap> (placement), NULL until something is placed in it (rn_mem_heap_of)
     void *map;      // shared types: [buffer contents]
 } RnMemory;
+void *rn_mem_heap_of(RnMemory *m);   // the memory's id<MTLHeap>, made if it isn't yet (NULL: shared memory, or none left)
 
 typedef struct RnBuffer {
     VkDeviceSize size;
@@ -19,6 +20,8 @@ typedef struct RnBuffer {
     void *gpu_of; uint64_t gpu;   // mtl's gpuAddress, cached for the draw path (recomputed when mtl changes)
     uint64_t heap_off;      // placed in its memory's heap: at this offset
     bool sparse;            // a Metal 4 placement sparse buffer: the engine binds its pages (vkQueueBindSparse)
+    bool placed;            // mtl is its own object, placed in mem's heap (mem may be freed before the buffer is destroyed: never read then)
+    bool as_only;           // for acceleration structures alone: addresses with no memory behind them (vkBindBufferMemory)
     bool sparse_binding;    // created with VK_BUFFER_CREATE_SPARSE_BINDING_BIT, however it is backed
     uint64_t fake;          // a sparse buffer whose Metal buffer is put off: the address the engine was given for it (rn_addr_real)
     bool unres;             // a sparse buffer backed whole that the engine has bound nothing into yet: not resident (free)

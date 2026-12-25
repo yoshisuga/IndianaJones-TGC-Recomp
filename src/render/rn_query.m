@@ -17,7 +17,7 @@ typedef struct RnQueryPool {
 } RnQueryPool;
 
 // vkCreateQueryPool(device, VkQueryPoolCreateInfo*, alloc, *pool)
-void I_vulkan_1_dll_vkCreateQueryPool(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateQueryPool) {
     const VkQueryPoolCreateInfo *ci = PTR(A1);
     RnQueryPool *p = calloc(1, sizeof *p);
     p->type = ci->queryType; p->n = ci->queryCount;
@@ -53,7 +53,7 @@ void I_vulkan_1_dll_vkCmdWriteTimestamp(CPU *c) {
 }
 
 // vkGetQueryPoolResults(device, pool, first, count, dataSize, pData, stride, flags)
-void I_vulkan_1_dll_vkGetQueryPoolResults(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkGetQueryPoolResults) {
     RnQueryPool *p = PTR(A1); uint32_t first = (uint32_t)A2, count = (uint32_t)A3;
     uint64_t size = AN(4), data = AN(5), stride = AN(6); uint32_t flags = (uint32_t)AN(7);   // AN(n): argument n
     { static _Atomic int said; if (said++ < 12) RN_LOG("query: get results pool %p #%u+%u size %llu stride %llu flags 0x%x (avail %d val %llu)\n", (void *)p, first, count,

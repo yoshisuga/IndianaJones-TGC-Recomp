@@ -212,7 +212,7 @@ static void sparse_pages(SparseMap *s, uint64_t first, uint64_t count, RnMemory 
     if (mem) {
         MTL4UpdateSparseBufferMappingOperation op = {
             .mode = MTLSparseTextureMappingModeMap, .bufferRange = NSMakeRange(first, count), .heapOffset = at };
-        [q updateBufferMappings:b heap:RN_OBJ(id<MTLHeap>, mem->heap) operations:&op count:1];
+        [q updateBufferMappings:b heap:RN_OBJ(id<MTLHeap>, rn_mem_heap_of(mem)) operations:&op count:1];
         return;
     }
     MTL4UpdateSparseBufferMappingOperation *ops = calloc(count, sizeof *ops);   // (the same page again and again: one each)
@@ -269,7 +269,7 @@ void rn_sparse_zero_check(void) {
     rn_cb_done(cb, ^(double start, double end, NSError *error) {
         static uint32_t was[16];
         for (int pg = 0; pg < 16; pg++) {
-            const uint32_t *w = (const uint32_t *)back.contents + pg * (RN_SPARSE_PAGE / 4);
+            const uint32_t *w = ((const uint32_t *)rn_contents(back)) + pg * (RN_SPARSE_PAGE / 4);
             uint32_t first = 0, n = 0;
             for (uint32_t i = 0; i < RN_SPARSE_PAGE / 4; i++) if (w[i] && !n++) first = i;
             if (n != was[pg] && said++ < 10) RN_LOG("sparse: the page of zeros of buffer %d has %u words written, the first at 0x%x: %08x %08x %08x %08x\n", pg, n, first * 4,
@@ -331,50 +331,69 @@ void rn_mem_report(void) {
            sparse_bound * (double)RN_SPARSE_PAGE / 1048576.0);
 }
 
+// Private memory gets its Metal heap when the first image, buffer or sparse page goes into it: the engine allocates some
+// that nothing on Metal is ever placed in (its pool for acceleration structures: vkBindBufferMemory).
+void *rn_mem_heap_of(RnMemory *m) {
+    if (!m || m->type != RN_MEM_PRIVATE) return NULL;
+    void *h = __atomic_load_n(&m->heap, __ATOMIC_ACQUIRE);
+    if (h) return h;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!m->heap) {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        hd.size = m->size;
+        if (rn_sparse()) hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;   // its pages may back a sparse buffer
+        uint64_t t0 = rn_now();
+        id<MTLHeap> made = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newHeapWithDescriptor:hd];
+        rn_cost(RN_COST_HEAP, t0);
+        if (made) {
+            void *k = RN_RETAIN(made);
+            rn_resident(k, true);
+            rn_mem_heap += m->size;
+            __atomic_store_n(&m->heap, k, __ATOMIC_RELEASE);
+        } else RN_LOG("memory: no heap of %llu bytes\n", (unsigned long long)m->size);
+    }
+    h = m->heap;
+    pthread_mutex_unlock(&mu);
+    return h;
+}
 // vkAllocateMemory(device, VkMemoryAllocateInfo*, alloc, *memory)
-void I_vulkan_1_dll_vkAllocateMemory(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkAllocateMemory) {
     const VkMemoryAllocateInfo *ai = PTR(A1);
     id<MTLDevice> d = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
     RnMemory *m = calloc(1, sizeof *m);
     m->size = ai->allocationSize; m->type = ai->memoryTypeIndex;
     if (m->type == RN_MEM_PRIVATE) {
-        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
-        hd.type = MTLHeapTypePlacement;
-        hd.storageMode = MTLStorageModePrivate;
-        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = ai->allocationSize;
-        if (rn_sparse()) hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;   // its pages may back a sparse buffer
-        uint64_t t0_rn_cost_heap = rn_now();
-    id<MTLHeap> h = [d newHeapWithDescriptor:hd];
-    rn_cost(RN_COST_HEAP, t0_rn_cost_heap);
-        if (!h) { free(m); RN_LOG("vkAllocateMemory: no heap of %llu bytes\n", (unsigned long long)ai->allocationSize); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
-        m->heap = RN_RETAIN(h);
-        rn_resident(m->heap, true);
+        // (its heap is made when something is placed in it: rn_mem_heap_of)
     } else {
         id<MTLBuffer> b = [d newBufferWithLength:ai->allocationSize
                                          options:MTLResourceStorageModeShared |
                                                  (m->type == RN_MEM_SHARED ? MTLResourceCPUCacheModeWriteCombined : 0) |
                                                  MTLResourceHazardTrackingModeUntracked];
         if (!b) { free(m); RN_LOG("vkAllocateMemory: no buffer of %llu bytes\n", (unsigned long long)ai->allocationSize); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
-        m->buffer = RN_RETAIN(b); m->map = b.contents;
+        m->buffer = RN_RETAIN(b); m->map = rn_contents(b);
         { extern void rn_hunt_mem(RnMemory *, bool); rn_hunt_mem(m, true); }
         rn_resident(m->buffer, true);
     }
     uint64_t t = mem_total += ai->allocationSize;
-    if (m->heap) rn_mem_heap += ai->allocationSize; else rn_mem_shared += ai->allocationSize;
+    if (m->type != RN_MEM_PRIVATE) rn_mem_shared += ai->allocationSize;
+    if (ai->allocationSize >= (32u << 20)) RN_LOG("memory: the engine allocates %llu MB, type %u\n", (unsigned long long)(ai->allocationSize >> 20), m->type);
     RN_TRACE("vkAllocateMemory: type %u, %llu bytes (total %.1f MiB)\n", m->type, (unsigned long long)ai->allocationSize, t / 1048576.0);
     *(uint64_t *)PTR(A3) = RN_TOKEN(m);
     RET(VK_SUCCESS);
 }
 // vkFreeMemory(device, memory, alloc)
-void I_vulkan_1_dll_vkFreeMemory(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkFreeMemory) {
     RnMemory *m = PTR(A1);
     if (!m) return;
     rn_bind_log("-mem", m, m, 0, m->size);
     if (m->map) { extern void rn_hunt_mem(RnMemory *, bool); rn_hunt_mem(m, false); }
     mem_total -= m->size;
     sparse_forget(m);
-    if (m->heap) rn_mem_heap -= m->size; else rn_mem_shared -= m->size;
+    if (m->heap) rn_mem_heap -= m->size; else if (m->type != RN_MEM_PRIVATE) rn_mem_shared -= m->size;
     { extern void rn_bda_forget(void *); rn_bda_forget(m->buffer); }   // (its device addresses name nothing from here)
     rn_defer_retire(m->buffer); rn_defer_retire(m->heap);   // command buffers don't keep them alive
     free(m);
@@ -390,7 +409,7 @@ void I_vulkan_1_dll_vkUnmapMemory(CPU *c) { }
 
 // ---------------- buffers ----------------
 // vkCreateBuffer(device, VkBufferCreateInfo*, alloc, *buffer)
-void I_vulkan_1_dll_vkCreateBuffer(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateBuffer) {
     const VkBufferCreateInfo *ci = PTR(A1);
     RnBuffer *b = rn_pool_get(RN_POOL_BUFFER, sizeof *b);
     b->size = ci->size; b->usage = ci->usage;
@@ -449,15 +468,15 @@ void rn_pool_put(int kind, void *obj, size_t size) {
     pools[kind].obj[pools[kind].n++] = obj;
     pthread_mutex_unlock(&pools[kind].mu);
 }
-void I_vulkan_1_dll_vkDestroyBuffer(CPU *c) { RnBuffer *b = PTR(A1);
-    if (b && b->mem && b->mem->heap) rn_bind_log("-buf", b, b->mem, b->heap_off, b->size);
+RN_POOLED(I_vulkan_1_dll_vkDestroyBuffer) { RnBuffer *b = PTR(A1);
+    if (b && b->placed) rn_bind_log("-buf", b, b->mem, b->heap_off, b->size);
     if (b) { extern void rn_ind_forget(RnBuffer *); rn_ind_forget(b); }
     if (b && b->fake) { pthread_mutex_lock(&sparse_mu); fakes[(b->fake - RN_FAKE_BASE) >> 40] = NULL; pthread_mutex_unlock(&sparse_mu); }
-    if (b && b->mem && b->mem->heap && b->mtl) rn_mem_placed_buf -= b->size;
-    if (b && !b->mem && b->mtl && !b->sparse && !b->unres) rn_mem_own_buf -= RN_OBJ(id<MTLBuffer>, b->mtl).length;
+    if (b && b->placed && b->mtl) rn_mem_placed_buf -= b->size;
+    if (b && !b->mem && b->mtl && !b->sparse && !b->unres && !b->as_only) rn_mem_own_buf -= RN_OBJ(id<MTLBuffer>, b->mtl).length;
     if (b && !b->mem && b->mtl && b->unres) { rn_bda_forget(b->mtl); rn_defer_release(b->mtl); b->mtl = NULL; }   // (never resident)
     if (b && b->sparse) { pthread_mutex_lock(&sparse_mu); SparseMap *m = sparse_map(b->mtl); if (m) { for (uint64_t p = 0; p < m->pages; p++) sparse_bound -= m->mem[p] != NULL; free(m->mem); *m = (SparseMap){0}; rn_nsparse--; } pthread_mutex_unlock(&sparse_mu); }
-    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); rn_defer_retire(b->mtl); b->mtl = NULL; } if (b->mem && b->mem->heap) rn_bda_forget(b->mtl); if (b->mem && b->mem->heap) { rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; rn_pool_put(RN_POOL_BUFFER, b, sizeof *b); } }
+    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); rn_defer_retire(b->mtl); b->mtl = NULL; } if (b->placed) rn_bda_forget(b->mtl); if (b->placed) { rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; rn_pool_put(RN_POOL_BUFFER, b, sizeof *b); } }
 
 // (debugging) RT_RN_BIND_LOG=path: every bind into an engine heap and every destroy, one line each
 void rn_bind_log(const char *kind, void *obj, void *mem, uint64_t off, uint64_t size) {
@@ -485,17 +504,33 @@ void I_vulkan_1_dll_vkGetBufferMemoryRequirements(CPU *c) {
     }
 }
 // vkBindBufferMemory(device, buffer, memory, offset)
-void I_vulkan_1_dll_vkBindBufferMemory(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkBindBufferMemory) {
     RnBuffer *b = PTR(A1); RnMemory *m = PTR(A2); VkDeviceSize off = A3;
+    // A buffer for acceleration structures and nothing else: ours are Metal's own objects (rn_rt.m), and all the engine
+    // uses of the buffer is its address. So it gets addresses with no memory behind them (a sparse buffer nothing is
+    // mapped into), and its memory no heap unless something else goes there too. RT_RN_AS_MEMORY=1: placed as any other
+    enum { AS_ONLY = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+    static int as_memory = -1; if (as_memory < 0) as_memory = getenv("RT_RN_AS_MEMORY") != NULL;
+    if (m->type == RN_MEM_PRIVATE && !as_memory && (b->usage & VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) && !(b->usage & ~(VkBufferUsageFlags)AS_ONLY)) {
+        id<MTLBuffer> mb = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:(b->size + RN_SPARSE_PAGE - 1) & ~(uint64_t)(RN_SPARSE_PAGE - 1)
+                                options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked placementSparsePageSize:MTLSparsePageSize64];
+        if (mb) {
+            b->mtl = RN_RETAIN(mb); b->offset = 0; b->heap_off = off; b->as_only = true;
+            RN_LOG("buffer: %llu MB for acceleration structures at GPU 0x%llx: addresses only, no memory\n", (unsigned long long)(b->size >> 20), (unsigned long long)mb.gpuAddress);
+            RET(VK_SUCCESS); return;
+        }
+    }
     b->mem = m;
-    if (m->heap) {
+    if (rn_mem_heap_of(m)) {
         id<MTLBuffer> mb = [RN_OBJ(id<MTLHeap>, m->heap) newBufferWithLength:b->size options:MTLResourceStorageModePrivate offset:off];
         if (!mb) { RN_LOG("vkBindBufferMemory: placing %llu bytes at %llu failed\n", (unsigned long long)b->size, (unsigned long long)off); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
-        b->mtl = RN_RETAIN(mb); b->offset = 0; b->heap_off = off; rn_mem_placed_buf += b->size;
+        b->placed = true; b->mtl = RN_RETAIN(mb); b->offset = 0; b->heap_off = off; rn_mem_placed_buf += b->size;
         rn_bind_log("buf", b, m, off, b->size);
         rn_sparse_overlap(m, off, b->size, "a buffer");
         if (b->size >= (8u << 20)) { static _Atomic int said; if (said++ < 60) RN_LOG("buffer: %llu MB (usage 0x%x) at GPU 0x%llx (heap memory %p + 0x%llx)\n",
             (unsigned long long)(b->size >> 20), b->usage, (unsigned long long)mb.gpuAddress, (void *)m, (unsigned long long)off); }
+    } else if (m->type == RN_MEM_PRIVATE) {   // (no memory left for its heap)
+        RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return;
     } else {
         b->mtl = m->buffer; b->offset = off;   // borrowed: the memory owns it
     }
@@ -545,11 +580,11 @@ static void sparse_bind(const VkSparseBufferMemoryBindInfo *bb, uint32_t n) {
                     if (same_mem && !(live[t].b == b && live[t].r - live[t].mo == r - mo)) moved = true;   // that memory was mapped elsewhere
                     if (same_range) { if (m && live[t].m && (live[t].m != m || live[t].r - live[t].mo != r - mo)) rebound = true; live[t] = live[--nl]; } else t++;
                 }
-                if (m) { if (nl < 4096) live[nl++] = (typeof(live[0])){b, m, r, mo, sz}; nb++; bytes += sz; nshared += !m->heap; } else nun++;
+                if (m) { if (nl < 4096) live[nl++] = (typeof(live[0])){b, m, r, mo, sz}; nb++; bytes += sz; nshared += m->type != RN_MEM_PRIVATE; } else nun++;
                 nmoved += moved; nrebound += rebound;
-                if (lg < 24 && (moved || rebound || !m || (m && !m->heap) || lg < 6)) { lg++;
+                if (lg < 24 && (moved || rebound || !m || (m && m->type != RN_MEM_PRIVATE) || lg < 6)) { lg++;
                     RN_LOG("sparse(whole): buffer %p (%llu MB) %s 0x%llx + 0x%llx <- memory %p (%s, %llu MB) at 0x%llx%s%s\n", (void *)b, (unsigned long long)(b->size >> 20), m ? "bind" : "unbind",
-                           (unsigned long long)r, (unsigned long long)sz, (void *)m, !m ? "-" : m->heap ? "heap" : "shared/mapped", m ? (unsigned long long)(m->size >> 20) : 0, (unsigned long long)mo,
+                           (unsigned long long)r, (unsigned long long)sz, (void *)m, !m ? "-" : m->type == RN_MEM_PRIVATE ? "heap" : "shared/mapped", m ? (unsigned long long)(m->size >> 20) : 0, (unsigned long long)mo,
                            moved ? " MOVED (memory was mapped elsewhere)" : "", rebound ? " REBOUND (range had other memory)" : ""); }
                 if ((nb + nun) % 500 == 0) RN_LOG("sparse(whole): %llu binds (%.1f MB, %llu of shared/mapped memory), %llu unbinds, %llu moved, %llu rebound; %u ranges live\n",
                     (unsigned long long)nb, bytes / 1048576.0, (unsigned long long)nshared, (unsigned long long)nun, (unsigned long long)nmoved, (unsigned long long)nrebound, nl);
@@ -557,7 +592,7 @@ static void sparse_bind(const VkSparseBufferMemoryBindInfo *bb, uint32_t n) {
             }
             if (!b || !b->sparse || !q) continue;   // backed whole: nothing to do
             uint64_t r = mb[k].resourceOffset, sz = mb[k].size, mo = mb[k].memoryOffset;
-            if (r % RN_SPARSE_PAGE || mo % RN_SPARSE_PAGE || (m && !m->heap)) {
+            if (r % RN_SPARSE_PAGE || mo % RN_SPARSE_PAGE || (m && m->type != RN_MEM_PRIVATE)) {
                 if (said++ < 20) RN_LOG("vkQueueBindSparse: bind at 0x%llx (memory 0x%llx, type %u) not page aligned or not a heap: skipped\n",
                                         (unsigned long long)r, (unsigned long long)mo, m ? m->type : 99);
                 continue;
@@ -584,7 +619,7 @@ void rn_sparse_bind(const void *binds, uint32_t n) {
 }
 
 // vkQueueBindSparse(queue, count, VkBindSparseInfo*, fence). One queue: the semaphores need nothing.
-void I_vulkan_1_dll_vkQueueBindSparse(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkQueueBindSparse) {
     uint32_t n = (uint32_t)A1; const VkBindSparseInfo *bi = PTR(A2); RnSync *f = PTR(A3);
     for (uint32_t i = 0; i < n; i++) {
         bool done = false;
@@ -617,7 +652,7 @@ void I_vulkan_1_dll_vkCreateCommandPool(CPU *c) {
 }
 void I_vulkan_1_dll_vkDestroyCommandPool(CPU *c) { free(PTR(A1)); }
 // vkAllocateCommandBuffers(device, VkCommandBufferAllocateInfo*, VkCommandBuffer*)
-void I_vulkan_1_dll_vkAllocateCommandBuffers(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkAllocateCommandBuffers) {
     const VkCommandBufferAllocateInfo *ai = PTR(A1);
     uint64_t *out = PTR(A2);
     for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
@@ -637,7 +672,7 @@ static RnSync *sync_new(bool fence, bool signaled) {
     s->magic = 0x434e5953u;
     return s;
 }
-void I_vulkan_1_dll_vkCreateFence(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateFence) {
     const VkFenceCreateInfo *ci = PTR(A1);
     *(uint64_t *)PTR(A3) = RN_TOKEN(sync_new(true, ci->flags & VK_FENCE_CREATE_SIGNALED_BIT));
     RET(VK_SUCCESS);
@@ -645,7 +680,7 @@ void I_vulkan_1_dll_vkCreateFence(CPU *c) {
 // A semaphore is a shared event. id Tech 8 paces its frames with timeline semaphores (VkSemaphoreTypeCreateInfo):
 // the event's value is the timeline's, starting at the initial value; submits signal it (rn_engine_submit, rn_frame.m)
 // and the engine reads or waits for it on the CPU.
-void I_vulkan_1_dll_vkCreateSemaphore(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkCreateSemaphore) {
     const VkSemaphoreCreateInfo *ci = PTR(A1);
     RnSync *s = sync_new(false, false);
     for (const VkBaseInStructure *n = ci->pNext; n; n = n->pNext)
@@ -691,7 +726,7 @@ static void wait_note(CPU *c, RnSync *s, uint64_t value) {
     pthread_mutex_unlock(&mu);
 }
 // vkWaitSemaphores(device, VkSemaphoreWaitInfo*, timeout ns): all of them, or any (VK_SEMAPHORE_WAIT_ANY_BIT)
-void I_vulkan_1_dll_vkWaitSemaphores(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkWaitSemaphores) {
     const VkSemaphoreWaitInfo *wi = PTR(A1);
     uint64_t timeout = A2, start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     bool any = wi->flags & VK_SEMAPHORE_WAIT_ANY_BIT;
@@ -727,8 +762,8 @@ static void sync_free(RnSync *s, const char *what, CPU *c) {
     s->magic = 0;
     RN_RELEASE(s->event); free(s);
 }
-void I_vulkan_1_dll_vkDestroyFence(CPU *c) { sync_free(PTR(A1), "vkDestroyFence", c); }
-void I_vulkan_1_dll_vkDestroySemaphore(CPU *c) { sync_free(PTR(A1), "vkDestroySemaphore", c); }
+RN_POOLED(I_vulkan_1_dll_vkDestroyFence) { sync_free(PTR(A1), "vkDestroyFence", c); }
+RN_POOLED(I_vulkan_1_dll_vkDestroySemaphore) { sync_free(PTR(A1), "vkDestroySemaphore", c); }
 
 static bool fence_done(RnSync *f) {
     uint64_t t = f->target;
@@ -750,7 +785,7 @@ void I_vulkan_1_dll_vkResetFences(CPU *c) {
     RET(VK_SUCCESS);
 }
 // vkWaitForFences(device, count, fences, waitAll, timeout ns)
-void I_vulkan_1_dll_vkWaitForFences(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkWaitForFences) {
     uint32_t n = (uint32_t)A1; const uint64_t *fs = PTR(A2); bool all = (uint32_t)A3; uint64_t timeout = AN(4);
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (;;) {

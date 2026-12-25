@@ -30,20 +30,20 @@ void rn_end_rendering(uint64_t token);
 // ---------------- command buffers, submission, swap chain ----------------
 
 // vkBeginCommandBuffer(commandBuffer, beginInfo)
-void I_vulkan_1_dll_vkBeginCommandBuffer(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkBeginCommandBuffer) {
     rn_cmd_open(A0);
     RnCmd *cmd = PTR(A0);
     if (cmd && cmd->vk) memset(cmd->vk, 0, sizeof(RnVkState));   // a recording starts with no state bound
     RET(VK_SUCCESS);
 }
 // vkEndCommandBuffer(commandBuffer)
-void I_vulkan_1_dll_vkEndCommandBuffer(CPU *c) { rn_cmd_close(A0); RET(VK_SUCCESS); }
+RN_POOLED(I_vulkan_1_dll_vkEndCommandBuffer) { rn_cmd_close(A0); RET(VK_SUCCESS); }
 // vkQueueSubmit(queue, submitCount, pSubmits, fence)
-void I_vulkan_1_dll_vkQueueSubmit(CPU *c) { RET(rn_engine_submit((uint32_t)A1, A2, A3)); }
+RN_POOLED(I_vulkan_1_dll_vkQueueSubmit) { RET(rn_engine_submit((uint32_t)A1, A2, A3)); }
 // vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex)
 void I_vulkan_1_dll_vkAcquireNextImageKHR(CPU *c) { RET(rn_swapchain_acquire(A1, A3, AN(4), AN(5))); }
 // vkQueuePresentKHR(queue, pPresentInfo)
-void I_vulkan_1_dll_vkQueuePresentKHR(CPU *c) {
+RN_POOLED(I_vulkan_1_dll_vkQueuePresentKHR) {
     extern void rn_frame_at_present(void);
     rn_frame_at_present();   // (the frame's submits are over: rn_frame.m counts it)
     RET(rn_swapchain_present(A0, A1));
@@ -202,9 +202,9 @@ void I_vulkan_1_dll_vkCreatePipelineCache(CPU *c) {
     RET(VK_SUCCESS);
 }
 // vkCreateGraphicsPipelines(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines)
-void I_vulkan_1_dll_vkCreateGraphicsPipelines(CPU *c) { rn_pipeline_create((uint32_t)A2, A3, AN(5)); RET(VK_SUCCESS); }
+RN_POOLED(I_vulkan_1_dll_vkCreateGraphicsPipelines) { rn_pipeline_create((uint32_t)A2, A3, AN(5)); RET(VK_SUCCESS); }
 // vkCreateComputePipelines(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines)
-void I_vulkan_1_dll_vkCreateComputePipelines(CPU *c) { rn_compute_create_n((uint32_t)A2, A3, AN(5)); RET(VK_SUCCESS); }
+RN_POOLED(I_vulkan_1_dll_vkCreateComputePipelines) { rn_compute_create_n((uint32_t)A2, A3, AN(5)); RET(VK_SUCCESS); }
 // vkCmdCopyBufferToImage(commandBuffer, srcBuffer, dstImage, dstImageLayout, regionCount, pRegions)
 void I_vulkan_1_dll_vkCmdCopyBufferToImage(CPU *c) { rn_copy_buffer_to_image(A0, A1, A2, (uint32_t)AN(4), AN(5)); }
 // vkFlushMappedMemoryRanges(device, memoryRangeCount, pMemoryRanges): unified memory, always coherent
