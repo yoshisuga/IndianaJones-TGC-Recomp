@@ -1,0 +1,64 @@
+Third-party notices
+
+This port is built on Recomp-Framework (https://github.com/NightSightProductions/Recomp-Framework; its license is
+framework/LICENSE). The Metal renderer (src/render), the shader and Steam tools (tools), scripts/ and the installer
+(setup/macos) start from DOOM The Dark Ages Recomp (https://github.com/NightSightProductions/DOOM-The-Dark-Ages-Recomp):
+
+MIT License
+
+Copyright (c) 2026 NightSightProductions
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+This license covers the code in this repository only. DOOM, its executable, its
+DLLs and its data are the property of their respective owners and are not part
+of this project. Code generated from the game's code by the build must never be
+redistributed.
+
+Third-party components are listed in framework/LICENSE.
+
+scripts/updates.sh and tools/steam_updates.py hold the game's Steam build by rewriting Steam's app manifest, an idea
+and design adapted from steam-update-freezer (https://github.com/mysteriousdev777/steam-update-freezer):
+
+MIT License
+
+Copyright (c) 2026 mysteriousdev777
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The macOS installer also carries SPIRV-Cross (https://github.com/KhronosGroup/SPIRV-Cross), by The Khronos Group,
+under the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).

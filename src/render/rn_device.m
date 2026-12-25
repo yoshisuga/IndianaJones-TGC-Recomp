@@ -113,10 +113,10 @@ int rn_start_check(void) {
     RN_LOG("this Mac's GPU (%s%s) has no hardware ray tracing: the game needs an M3 or later\n", gpu,
            metal4 ? "" : ", no Metal 4");
     char text[512];
-    snprintf(text, sizeof text, "DOOM: The Dark Ages needs hardware ray tracing, which Apple silicon has from the M3 on. "
-             "This Mac has %s.\n\nDOOM The Dark Ages Recomp runs on Macs with an M3 or later chip.", gpu);
+    snprintf(text, sizeof text, "Indiana Jones and the Great Circle needs hardware ray tracing, which Apple silicon has from the M3 on. "
+             "This Mac has %s.\n\nIndiana Jones and the Great Circle Recomp runs on Macs with an M3 or later chip.", gpu);
     HostAlert alert = {.style = HOST_ALERT_CRITICAL,
-                       .title = "This Mac can't run DOOM: The Dark Ages",
+                       .title = "This Mac can't run Indiana Jones and the Great Circle",
                        .text = text,
                        .buttons = (const char *const[]){"Quit"},
                        .button_count = 1,

@@ -2,8 +2,11 @@
 // the runtime needs for this game comes from here.
 #include "game.h"
 
+int rn_start_check(void);
+
 const RtGame rt_game = {
     .name = "Indiana Jones and the Great Circle",
+    .start_check = rn_start_check,   // an M3 or later (hardware ray tracing), else a message (src/render/rn_device.m)
     .exe = "TheGreatCircle.exe",                         // the Windows executable in the game folder
     .win_dir = "C:\\Games\\IndianaJonesandtheGreatCircle",     // where the game believes it is installed (no trailing backslash)
     .data_name = "indiana-jones-and-the-great-circle-recomp",                  // ~/Library/Application Support/indiana-jones-and-the-great-circle-recomp: other drives, saves, settings
@@ -22,6 +25,16 @@ const RtGame rt_game = {
     .exe_sha256 = "8353f7d87ca7978fb56cb44ddb181459d6983a7495205bdf27193c1bd40afa7c",
     .source_sha256 = "68ef9be325743e304062728f667fdc6b3fba42243f9065a9a6b48b1b23418311",
     .steam_build = "23432849",
+    // that build's depots (steamapps/appmanifest_2677660.acf), for the message after a Steam update: its button copies the
+    // Steam console commands that download them
+    .steam_depots = (const RtSteamDepot[]){
+        { 2677661, "6237523072047006667", 124760039362 },
+        { 2677662, "5084568945809971997", 411047360 },
+        { 2830501, "6601360459876353050", 224920844 },
+        { 0 },
+    },
+    .steam_update_help = "Afterwards, to keep Steam from updating the game again: quit Steam and run "
+                         "scripts/updates.sh hold in the project's folder (README.md, \"Supported game version\").",
     // what SteamStub checked: the game only starts with Steam for Mac running and signed in to an account that owns it
     .steam_require_ownership = 1,
     // the exe is compiled for AVX2 and translated with it (RECOMP_AVX in the Makefile): CPUID reports it
@@ -34,3 +47,14 @@ const RtGame rt_game = {
     // safe mode deletes the saved video settings (TheGreatCircleConfig.local), so they were lost at every launch
     .extra_args = (const char *const[]){ "+set", "r_antialiasing", "0", "+set", "com_safemodeCheckAfterCrash", "0", NULL },
 };
+
+// RT_RN_COMPILE_SHADERS=1 (scripts/build.sh and the installer): macOS compiles the ray tracing kernels and the app quits,
+// before the game loads anything. macOS keeps what it compiled for this app location, so the first game start does not
+// wait for it.
+#include <stdlib.h>
+#include <unistd.h>
+__attribute__((constructor)) static void compile_shaders_only(void) {
+    if (!getenv("RT_RN_COMPILE_SHADERS")) return;
+    extern int rn_compile_shaders(void);
+    _exit(rn_compile_shaders());
+}
