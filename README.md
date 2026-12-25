@@ -15,7 +15,9 @@ Nothing from the game is stored here: the app is built from your own copy.
 
 ## Install
 
-Open `IndianaJones-TGC-Recomp-macOS.dmg`, start the installer and choose your game folder. It translates and compiles the
+Download `IndianaJones-TGC-Recomp-macOS.dmg` from
+[Releases](https://github.com/yoshisuga/IndianaJones-TGC-Recomp/releases), open it, start the installer from the disk image
+(don't copy it out first) and choose your game folder. It translates and compiles the
 game on your Mac, starts it once for a few seconds to collect its shaders, and installs
 "Indiana Jones and the Great Circle.app". The installer contains no part of the game.
 
@@ -33,10 +35,23 @@ The same without its window:
 scripts/build.sh "/path/to/The Great Circle"
 ```
 
-Needs SPIRV-Cross too (`brew install spirv-cross`). `framework/` must be a checkout of Recomp-Framework (or a link to
-one). Without a path, the script looks in the Steam library. The app is made in `build/`.
+Needs SPIRV-Cross too (`brew install spirv-cross`), and in `framework/` this fork of Recomp-Framework, which has fixes the
+game relies on:
+
+```
+git clone -b win64/not-functions-list https://github.com/yoshisuga/Recomp-Framework framework
+```
+
+Without a path, the script looks in the Steam library. The app is made in `build/`.
 
 `setup/macos/build_installer.sh` makes the installer's disk image in `build-macos-dist/`.
+
+## Known problems
+
+- Temporal anti-aliasing is off, because it smears the picture. MetalFX upscaling is not connected.
+- A red light smudge can show after fast turns.
+- Saves stay on the Mac: they are not synced with Steam Cloud.
+- Peru and the start of Gizeh have been tested; other levels have had little or no testing.
 
 ## Supported game version
 
